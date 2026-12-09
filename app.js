@@ -398,7 +398,7 @@
   const rand = n => Math.floor(Math.random() * n);
   function shuffle(a) { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = rand(i + 1); [a[i], a[j]] = [a[j], a[i]]; } return a; }
   const normZh = s => s.replace(/[\s，。！？、；：“”‘’（）《》〈〉…—·,.!?;:"'()\[\]~～\-]/g, '');
-  const normPin = s => s.toLowerCase().replace(/u:|ü/g, 'v').replace(/[\s'’·\-]/g, '').replace(/[05]/g, '');
+  const normPin = s => s.toLowerCase().replace(/u:|ü/g, 'v').replace(/[\s'’·.…\-]/g, '').replace(/[05]/g, '');
   const letters = s => s.toLowerCase().replace(/u:|[üǖǘǚǜ]/g, 'v').normalize('NFD').replace(/[^a-z]/g, '');
   const toneDigits = s => s.replace(/[^0-5]/g, '').replace(/0/g, '5');
   const wordToks = s => s.t.filter(t => t.k !== 'p');
@@ -1294,7 +1294,7 @@
       const w = byWord[task.word], inp = textInput('the word, in characters');
       const go = () => {
         const v = normZh(inp.value); if (!v) return;
-        const ok = v === w.w;
+        const ok = v === normZh(w.w);
         if (!ok && byWord[v] && overlaps(byWord[v], byWord[w.w])) {       // another real word with a shared meaning: the app cannot call it wrong
           return finish(task, { verdict: 'unchecked', res: {}, answer: v,
             lines: [{ label: v, ok: null, note: 'has a meaning in common with this one, so it is not counted as wrong. The word wanted here was ' + w.w }] });
