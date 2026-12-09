@@ -1,7 +1,7 @@
 (function () {
   'use strict';
   const D = window.DATA, F = window.FSRS;
-  const RELEASE = 42;         // shown in the menu; goes up with the cache name in sw.js
+  const RELEASE = 43;         // shown in the menu; goes up with the cache name in sw.js
   const SENT_REST = 20 * 3600000;      // a sentence is not shown again within this time
   const TARGET_R = 0.85;      // aim to remember about 85% at the moment of review
   const DUE_THRESHOLD = 15;   // nothing new while this many parts are below target
@@ -821,10 +821,10 @@
     el('div', { class: 'under2' },
       el('button', { class: 'qlink', title: 'Simple questions for the next half hour', text: '‹ simpler', onclick: () => nudgeEase(1) }),
       el('button', { class: 'qlink', title: 'Complex questions and more reading for the next half hour', text: 'more complex ›', onclick: () => nudgeEase(-1) })),
-    el('div', { class: 'under two vocabbar' }, el('button', { class: 'vocabbtn', text: 'Vocab test', onclick: () => showVocab() }),
-      el('button', { class: 'addbtn', text: '+ word to learn', onclick: () => showAddWord() }),
-      el('button', { class: 'vocabbtn', text: 'Chinese lesson vocab', onclick: showLessonVocab }),
-      el('button', { class: 'vocabbtn', text: 'Chinese lesson vocab test', onclick: () => showVocab(true) }))];
+    el('div', { class: 'vocabbar practice-vocab' }, el('button', { class: 'vlink', text: 'Vocab test', onclick: () => showVocab() }),
+      el('button', { class: 'vlink', text: 'Chinese lesson vocab test', onclick: () => showVocab(true) }),
+      el('button', { class: 'vlink addbtn', text: '+ word to learn', onclick: () => showAddWord() }),
+      el('button', { class: 'vlink', text: 'Chinese lesson vocab', onclick: showLessonVocab }))];
 
   let sortTouched = false;
   function showSort(batch) {
@@ -1048,21 +1048,33 @@
     const sections = [...groups.keys()].sort().reverse().map(date => el('section', { class: 'lesson-date' },
       el('h2', null, el('time', { datetime: date, text: fmt.format(new Date(date + 'T00:00:00Z')) })),
       el('ol', null, groups.get(date).map(entry => {
-        const notes = entry.notes || [];
+        const notes = entry.notes || [], info = { p: entry.p, g: entry.en };
+        const details = el('div', { class: 'lesson-details', id: 'lesson-details-' + entry.w, hidden: '' },
+          el('div', { class: 'lesson-score small' }),
+          notes.map(note => el('div', { class: 'lesson-note', text: note })));
+        const toggle = el('button', {
+          class: 'lesson-toggle', text: '⋯', title: notes.length ? 'Notes and rating' : 'Rating',
+          'aria-label': (notes.length ? 'Notes and rating for ' : 'Rating for ') + entry.w,
+          'aria-expanded': 'false', 'aria-controls': details.id,
+          onclick: () => {
+            details.hidden = !details.hidden;
+            toggle.setAttribute('aria-expanded', String(!details.hidden));
+          },
+        });
+        const hanzi = wordEl('button', entry.w, info, { class: 'lesson-hanzi', lang: 'zh-CN', text: entry.w }, e => {
+          const bounds = e.currentTarget.getBoundingClientRect();
+          wordMenu(entry.w, info, bounds.left, bounds.bottom);
+        });
         return el('li', { class: 'lesson-word', 'data-word': entry.w },
-          wordEl('button', entry.w, { p: entry.p, g: entry.en }, { class: 'lesson-hanzi', lang: 'zh-CN', text: entry.w }, e => {
-            const bounds = e.currentTarget.getBoundingClientRect();
-            wordMenu(entry.w, { p: entry.p, g: entry.en }, bounds.left, bounds.bottom);
-          }), ' ',
-          el('span', { class: 'pinyin', text: entry.p }),
-          el('div', { text: entry.en }), el('div', { class: 'lesson-score small muted' }),
-          notes.length ? el('div', { class: 'lesson-note', text: notes[0] }) : null,
-          notes.length > 1 ? el('details', null, el('summary', { text: 'More notes (' + (notes.length - 1) + ')' }),
-            notes.slice(1).map(note => el('div', { class: 'lesson-note', text: note }))) : null);
+          el('div', { class: 'lesson-line' },
+            el('div', null, hanzi, ' ', el('span', { class: 'pinyin', text: entry.p }), ' · ', entry.en), toggle),
+          details);
       }))));
-    screen('', el('h1', { text: 'Chinese lesson vocab' }),
-      el('button', { class: 'plain', text: 'Chinese lesson vocab test', onclick: () => showVocab(true) }),
-      el('button', { class: 'vlink', text: 'Back to practice', onclick: advance }),
+    screen('', el('div', { class: 'lesson-header' },
+      el('h1', { text: 'Chinese lesson vocab' }),
+      el('div', { class: 'vocabbar' },
+        el('button', { class: 'vlink', text: 'Chinese lesson vocab test', onclick: () => showVocab(true) }),
+        el('button', { class: 'vlink', text: 'Back to practice', onclick: advance }))),
       sections.length ? sections : el('p', { text: 'No lesson vocabulary in the downloaded word data.' }));
     refreshLessonScores();
   }
@@ -2038,8 +2050,9 @@
     const qw = current && current.word && byWord[current.word] && !(K.w[current.word] && K.w[current.word].drop) ? current.word : null;
     const panel = el('div', { class: 'panel' },
       el('button', { class: 'plain', text: 'Close', onclick: () => { $('menu').hidden = true; } }),
-      el('button', { class: 'plain', text: 'Chinese lesson vocab', onclick: () => { $('menu').hidden = true; showLessonVocab(); } }),
-      el('button', { class: 'plain', text: 'Chinese lesson vocab test', onclick: () => { $('menu').hidden = true; showVocab(true); } }),
+      el('div', { class: 'vocabbar' },
+        el('button', { class: 'vlink', text: 'Chinese lesson vocab', onclick: () => { $('menu').hidden = true; showLessonVocab(); } }),
+        el('button', { class: 'vlink', text: 'Chinese lesson vocab test', onclick: () => { $('menu').hidden = true; showVocab(true); } })),
       qw ? el('button', { class: 'plain', text: "I don't want to learn " + qw, onclick: () => {
         $('menu').hidden = true;
         log({ k: 'mark', w: qw, v: 'nowant', src: 'menu' });

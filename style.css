@@ -228,21 +228,28 @@ button.vlink { display: block; margin: 12px auto 0; border: 0; background: none;
   cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
 button.vlink:hover { color: var(--fg); }
 .connecting { text-align: center; margin-top: 30vh; }
-.under.vocabbar { margin-top: 14px; }
-.under button.vocabbtn, .under button.addbtn { color: var(--fg); }
-.under.vocabbar button { height: auto; min-height: 44px; }
-.under.vocabbar button:nth-child(n+3) { border-top: 1px solid var(--line); }
-.under.vocabbar button:nth-child(odd) { border-left: 0; }
-.lesson-date h2 { font-size: 19px; margin: 26px 0 8px; }
-.lesson-date ol { padding-left: 2.8em; margin: 0; }
-.lesson-word { padding: 8px 12px; margin-bottom: 3px; border-radius: 6px; background: var(--unkbg); }
+.vocabbar { display: flex; flex-wrap: wrap; justify-content: center; gap: 0 14px; margin: 6px 0; }
+.vocabbar button.vlink { margin: 0; min-height: 24px; }
+@media (max-width: 480px) {
+  .practice-vocab { display: grid; grid-template-columns: repeat(2, auto); justify-items: center; }
+}
+.lesson-header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 14px; }
+.lesson-header h1 { font-size: 21px; margin: 0; }
+.lesson-header .vocabbar { justify-content: flex-start; margin: 0; }
+.lesson-date h2 { font-size: 14px; margin: 10px 0 2px; }
+.lesson-date ol { padding-left: 27px; margin: 0; }
+.lesson-word { padding: 1px 4px; margin-bottom: 1px; background: var(--unkbg); font-size: 13px; line-height: 1.35; }
 .lesson-word[data-band=strong] { background: var(--okbg); }
 .lesson-word[data-band=partial] { background: #fbefcf; }
 .lesson-word[data-band=weak] { background: var(--badbg); }
-.lesson-hanzi { font: 24px var(--zh); margin-right: 6px; padding: 0; border: 0; color: var(--fg); background: transparent; cursor: pointer; }
+.lesson-line { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 4px; overflow-wrap: anywhere; }
+.lesson-hanzi, .lesson-toggle { padding: 0; border: 0; background: transparent; cursor: pointer; }
+.lesson-hanzi { font: 16px/1.1 var(--zh); color: var(--fg); }
+.lesson-toggle { min-width: 20px; font: inherit; color: var(--unk); }
+.lesson-toggle:hover, .lesson-toggle[aria-expanded=true] { color: var(--fg); background: var(--bg); }
+.lesson-details { padding: 3px 0; }
 .lesson-score { color: var(--unk); }
-.lesson-note { white-space: pre-line; overflow-wrap: anywhere; font-size: 14px; margin-top: 5px; }
-.lesson-word summary { font-size: 13px; margin-top: 5px; cursor: pointer; }
+.lesson-note { white-space: pre-line; overflow-wrap: anywhere; font-size: 13px; margin-top: 4px; }
 .addlist { margin-top: 12px; line-height: 1.9; }
 .addlist .zh { font-size: 18px; }
 .under2 { display: grid; grid-template-columns: 1fr 1.3fr 1fr; align-items: center; margin-top: 4px; }
