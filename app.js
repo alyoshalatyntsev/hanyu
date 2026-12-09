@@ -1,7 +1,7 @@
 (function () {
   'use strict';
   const D = window.DATA, F = window.FSRS;
-  const RELEASE = 43;         // shown in the menu; goes up with the cache name in sw.js
+  const RELEASE = 44;         // shown in the menu; goes up with the cache name in sw.js
   const SENT_REST = 20 * 3600000;      // a sentence is not shown again within this time
   const TARGET_R = 0.85;      // aim to remember about 85% at the moment of review
   const DUE_THRESHOLD = 15;   // nothing new while this many parts are below target
@@ -16,6 +16,7 @@
   const words = D.words, S = D.sentences, byWord = {};
   words.forEach((w, i) => { byWord[w.w] = w; w.i = i; });
   const lessonWords = new Map((D.lessonVocab || []).filter(entry => byWord[entry.w]).map(entry => [entry.w, entry]));
+  const latestLesson = Math.max(0, ...[...lessonWords.values()].map(entry => Date.parse(entry.date)));
   const targets = words.filter(w => w.lv === D.level);
   // order for finding out and teaching: level-4 words that have sentences first, each group in the list's frequency order
   const order = targets.filter(w => w.s.length).concat(targets.filter(w => !w.s.length));
@@ -160,6 +161,7 @@
     const okay = okayRefs.get(ev.id);      // "Basically right": counted as the right answer it would have been
     if (okay) ev = Object.assign({}, ev, { res: okay.res, verdict: 'right', sres: ev.sid ? 'good' : ev.sres });
     const res = ev.res || {};
+    const gradedLesson = lessonWords.has(ev.w) && Object.values(res).some(o => typeof o.ok === 'boolean' && o.how !== 'implied');
     K.nAns++;
     // slow for you: more than three times your usual time for this kind of question (and not a long pause away from it)
     const times = K.ms[ev.type] || (K.ms[ev.type] = []);
@@ -185,6 +187,11 @@
       if (o.ok) part.right++; else part.wrong++;
       part.last = o.ok;
       part.src = o.how === 'implied' ? 'implied' : 'tested';
+      // Keep the last graded card available even if a later lookup or mark
+      // changes the scheduler's current card for this part.
+      if (gradedLesson && typeof o.ok === 'boolean') {
+        (r.lessonTests ||= {})[p] = { ...part, card: { ...part.card } };
+      }
     });
     // In play, and out of it. A word leaves play when you have typed it right twice in a sitting, at least eight
     // questions apart (once, if you typed it right before it was ever taught). It is "known" when typed right on a
@@ -337,6 +344,7 @@
     return typeof v === 'number' ? v : 0;
   }
   const tested = part => !!part && part.right + part.wrong > 0;
+  const ratedR = (part, now) => part.last === false ? 0.3 : retr(part, now);
   const sentsOf = w => (byWord[w] ? byWord[w].s : []).filter(x => !K.retired[x[0]]);
   // ---------- words outside the HSK lists (通往): one you click, or mark, becomes a word of your own ----------
   // Its pinyin and meaning come from the dictionary entry the app already has for it (on the sentence's tile, or for
@@ -372,8 +380,7 @@
   function partR(w, p, now) {
     const r = K.w[w] || { parts: {} }, part = r.parts[p];
     if (!part) return p === 'm' ? (r.intro ? 0.5 : 0.3) : 0.7 * partR(w, 'm', now);       // no evidence yet
-    if (part.last === false) return 0.3;                                                    // missed and not yet repaired
-    return retr(part, now);
+    return ratedR(part, now);
   }
   // the chance of a right answer to a kind of question about a word
   function pRight(w, t, now) {
@@ -743,18 +750,52 @@
   // ---------- views ----------
   const main = $('main');
   let onEnter = null, onDigit = null;
+  let vocabBack = null, leavingVocab = false;
   document.addEventListener('keydown', e => {
-    if (e.isComposing || e.keyCode === 229 || !$('menu').hidden) return;
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape' && vocabBack) { e.preventDefault(); return backFromVocab(); }
+    if (!$('menu').hidden) return;
     if (e.key === 'Enter' && onEnter) { e.preventDefault(); onEnter(); }
     else if (onDigit && /^[1-4]$/.test(e.key) && document.activeElement.tagName !== 'INPUT') onDigit(+e.key - 1);
   });
   function screen(statusText, ...kids) {
+    vocabBack = null; leavingVocab = false;
+    if (history.state?.hanyuVocab) history.replaceState(null, '');
+    renderScreen(statusText, kids);
+  }
+  function renderScreen(statusText, kids) {
     onEnter = onDigit = null;
     $('status').textContent = statusText || '';
-    $('backBtn').hidden = (viewing < 0 ? backTop() : viewing - 1) < 0;
+    $('backBtn').hidden = !vocabBack && (viewing < 0 ? backTop() : viewing - 1) < 0;
     main.replaceChildren(...kids.flat().filter(Boolean));
     window.scrollTo(0, 0);
   }
+  function vocabScreen(statusText, ...kids) {
+    if (!vocabBack) {
+      const task = viewing >= 0 ? resume : current;
+      vocabBack = () => restorePractice(task && !task.done ? task : null);
+      history.pushState({ hanyuVocab: true }, '');
+    }
+    current = null; idle = null;
+    renderScreen(statusText, kids);
+  }
+  function backFromVocab() {
+    if (leavingVocab || !history.state?.hanyuVocab) return;
+    leavingVocab = true;
+    history.back();
+  }
+  window.addEventListener('popstate', () => {
+    if (!vocabBack) {
+      if (history.state?.hanyuVocab) history.replaceState(null, '');
+      return;
+    }
+    if (history.state?.hanyuVocab) return;
+    const back = vocabBack;
+    vocabBack = null; leavingVocab = false; idle = null;
+    viewing = -1; resume = null;
+    $('menu').hidden = $('wordmenu').hidden = true;
+    back();
+  });
   function textInput(placeholder, latin) {
     const i = el('input', { type: 'text', placeholder: placeholder || '', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
     if (latin) i.style.fontFamily = 'inherit'; else i.setAttribute('lang', 'zh-CN');
@@ -876,7 +917,6 @@
   // A word of the HSK lists, or one the app has a dictionary entry for, is marked want to learn and comes in soon.
   // Anything else is recorded as asked for, so it can be added to the data later.
   function showAddWord() {
-    const back = current && !current.done ? current : null;
     const inp = textInput('the word, in characters'), list = el('div', { class: 'small addlist' });
     const add = () => {
       const w = normZh(inp.value); if (!w) return;
@@ -890,9 +930,9 @@
       }
       inp.value = ''; inp.focus();
     };
-    screen('add a word', el('div', { class: 'prompt', text: 'Type a word you want to learn and press Add. It comes into practice soon.' }),
+    vocabScreen('add a word', el('div', { class: 'prompt', text: 'Type a word you want to learn and press Add. It comes into practice soon.' }),
       inp, el('button', { class: 'primary', text: 'Add', onclick: add }), list,
-      el('button', { class: 'vlink', text: 'Back to practice', onclick: () => (back ? showTask(back) : advance()) }));
+      el('button', { class: 'vlink', text: 'Back to practice', onclick: backFromVocab }));
     onEnter = add; inp.focus();
   }
 
@@ -951,9 +991,7 @@
       w, lesson: lessonOnly ? lessonWords.get(w) : null, dir: Math.random() < 0.5 ? 'zh' : 'en'
     }));
     if (!rows.length) return toast(lessonOnly ? 'No lesson words are available to test right now.' : 'No words to test right now.');
-    current = null; idle = null;
     const title = lessonOnly ? 'Chinese lesson vocab test' : 'vocab test';
-    const leave = lessonOnly ? showLessonVocab : advance;
     const started = Date.now();
     const table = el('div', { class: 'vt' }, el('div', { class: 'vrow head' }, el('span', { text: '' }), el('span', { text: 'Your answer' }), el('span', { class: 'c', text: "don't know" })));
     rows.forEach(r => {
@@ -994,6 +1032,7 @@
       onEnter = () => { vfb.flush(); save_(); };
     };
     const save_ = () => {
+      if (leavingVocab) return;
       const ms = Math.round((Date.now() - started) / rows.length);
       let right = 0, not = 0;
       rows.forEach(r => {
@@ -1008,37 +1047,66 @@
       });
       st.counter += rows.length; save();
       toast('Vocab test saved: ' + right + ' right, ' + not + ' not.');
-      leave();
+      if (lessonOnly) showLessonVocab();
+      else {
+        vocabBack = advance;
+        backFromVocab();
+      }
     };
     const ok = el('button', { class: 'primary', text: 'OK', onclick: check });
-    screen(title, el('div', { class: 'prompt', text: 'Write the English for the Chinese, and the Chinese for the English. Tick "don\'t know" rather than guess.' }),
-      table, ok, el('button', { class: 'vlink', text: lessonOnly ? 'Back to lesson vocab' : 'Back to practice', onclick: leave }));
+    vocabScreen(title, el('div', { class: 'prompt', text: 'Write the English for the Chinese, and the Chinese for the English. Tick "don\'t know" rather than guess.' }),
+      table, ok, el('button', { class: 'vlink', text: 'Back to practice', onclick: backFromVocab }));
     onEnter = null;
+  }
+
+  function estimateLessonRecall(entry, now) {
+    const word = byWord[entry.w], { correct = 0, errors = 0, lookup = 0 } = entry.usage || {};
+    // HSK bands approximate difficulty. A word outside HSK may still be an
+    // easy compound, so length and patterns apply regardless of band.
+    const difficulty = word.lv > D.dataLevel ? 18 : (word.lv - 1) * 5;
+    const complexity = Math.min(16, Math.max(0, entry.w.replaceAll('…', '').length - 1) * 4)
+      + (entry.w.includes('…') ? 6 : 0) + (entry.p.includes(' / ') ? 3 : 0);
+    const lessonAge = Math.max(0, (latestLesson - Date.parse(entry.date)) / 86400000);
+    // Older lessons have had more opportunity to consolidate through this
+    // review. After the review, estimates fade until there is actual practice.
+    const consolidation = Math.min(13, lessonAge / 6);
+    const elapsed = Math.max(0, (now - latestLesson) / 86400000);
+    const fading = Math.min(20, elapsed / 7);
+    const homework = Math.min(28, correct * 9) - Math.min(30, errors * 13 + lookup * 7);
+    const familiarity = 72 - difficulty - complexity + consolidation - fading + homework;
+    return Math.max(15, Math.min(90, familiarity)) / 100;
   }
 
   function refreshLessonScores() {
     const now = new Date();
     main.querySelectorAll('.lesson-word').forEach(row => {
       const w = row.dataset.word, r = K.w[w];
-      const scores = [['m', 'Meaning'], ['r', 'Recall'], ['u', 'Use']].filter(([p]) => r?.parts[p])
-        .map(([p, name]) => [name, partR(w, p, now)]);
-      let band = 'unrated', label = 'Not assessed';
+      const scores = Object.entries(PARTS).filter(([p]) => r?.lessonTests?.[p])
+        .map(([p, name]) => [name, ratedR(r.lessonTests[p], now)]);
+      let score, label;
       if (scores.length) {
-        const weakest = Math.min(...scores.map(([, chance]) => chance));
-        band = weakest >= TARGET_R ? 'strong' : weakest >= 0.5 ? 'partial' : 'weak';
-        label = scores.map(([name, chance]) => name + ' ' + Math.round(100 * chance) + '%').join(' · ');
-      } else if (r?.mark === 'unknown') {
-        band = 'weak'; label = 'Marked unknown';
-      } else if (r?.intro) {
-        label = 'Introduced';
+        score = Math.min(...scores.map(([, chance]) => chance));
+        label = 'Tested · ' + scores.map(([name, chance]) => name + ' ' + Math.round(100 * chance) + '%').join(' · ');
+      } else {
+        const entry = lessonWords.get(w);
+        score = estimateLessonRecall(entry, now);
+        const selfRating = r?.mark === 'easy' ? partR(w, 'r', now) : r?.mark === 'unknown' ? 0.3 : null;
+        if (selfRating !== null) score = score * 0.25 + selfRating * 0.75;
+        score = Math.round(score * 20) / 20;
+        const { correct = 0, errors = 0, lookup = 0 } = entry.usage || {};
+        const evidence = [correct ? correct + ' correct' : '',
+          errors ? errors + (errors === 1 ? ' error' : ' errors') : '',
+          lookup ? lookup + (lookup === 1 ? ' lookup or recall note' : ' lookups or recall notes') : ''].filter(Boolean);
+        label = 'Estimated familiarity ' + Math.round(100 * score) + '%';
+        if (selfRating !== null) label += ' · Marked ' + r.mark;
+        if (evidence.length) label += ' · Email evidence · ' + evidence.join(' · ');
       }
-      row.dataset.band = band;
+      row.dataset.band = score >= TARGET_R ? 'strong' : score >= 0.5 ? 'partial' : 'weak';
       row.querySelector('.lesson-score').textContent = label + (r?.drop ? ' · Hidden from practice' : '');
     });
   }
 
   function showLessonVocab() {
-    current = null; idle = 'lessons';
     const groups = new Map();
     for (const entry of lessonWords.values()) {
       if (!groups.has(entry.date)) groups.set(entry.date, []);
@@ -1070,12 +1138,13 @@
             el('div', null, hanzi, ' ', el('span', { class: 'pinyin', text: entry.p }), ' · ', entry.en), toggle),
           details);
       }))));
-    screen('', el('div', { class: 'lesson-header' },
+    vocabScreen('', el('div', { class: 'lesson-header' },
       el('h1', { text: 'Chinese lesson vocab' }),
       el('div', { class: 'vocabbar' },
         el('button', { class: 'vlink', text: 'Chinese lesson vocab test', onclick: () => showVocab(true) }),
-        el('button', { class: 'vlink', text: 'Back to practice', onclick: advance }))),
+        el('button', { class: 'vlink', text: 'Back to practice', onclick: backFromVocab }))),
       sections.length ? sections : el('p', { text: 'No lesson vocabulary in the downloaded word data.' }));
+    idle = 'lessons';
     refreshLessonScores();
   }
 
@@ -1992,6 +2061,7 @@
   let resume = null;       // the unanswered question to come back to
   const backTop = () => hist.length - 1 - (current && current.done ? 1 : 0);      // on a live result, "back" means the one before it
   function goBack() {
+    if (vocabBack) return backFromVocab();
     const i = viewing < 0 ? backTop() : viewing - 1;
     if (i < 0) return;
     if (viewing < 0) resume = current && !current.done ? current : null;
@@ -2002,6 +2072,9 @@
     if (viewing >= 0 && viewing < hist.length - 1) { viewing++; return showResult(hist[viewing].task, hist[viewing].out); }
     const t = viewing >= 0 ? resume : null;
     viewing = -1; resume = null;
+    restorePractice(t);
+  }
+  function restorePractice(t) {
     if (t && t.multi) return showPassage(t.item, t.parts);
     if (t && t.film) return showFilm(t.item, t.film);
     if (t && t.item) return t.step === 'sentence' ? showFollow({ step: 'sentence', item: t.item, span: t.span }) : t.step === 'bank' ? showFollow({ step: 'bank', item: t.item, ws: t.ws, at: t.at })
