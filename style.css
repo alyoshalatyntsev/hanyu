@@ -236,8 +236,10 @@ button.vlink:hover { color: var(--fg); }
 .lesson-header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 14px; }
 .lesson-header h1 { font-size: 21px; margin: 0; }
 .lesson-header .vocabbar { justify-content: flex-start; margin: 0; }
-.lesson-date h2 { font-size: 14px; margin: 10px 0 2px; }
-.lesson-date ol { padding-left: 27px; margin: 0; }
+.lesson-header .vlink[aria-pressed=true] { color: var(--fg); font-weight: 600; }
+.lesson-words h2 { font-size: 14px; margin: 10px 0 2px; }
+.lesson-words ol { padding-left: 27px; margin: 0; }
+.lesson-words:not([data-test-order]) .lesson-entry-date { display: none; }
 .lesson-word { padding: 1px 4px; margin-bottom: 1px; background: var(--unkbg); font-size: 13px; line-height: 1.35; }
 .lesson-word[data-band=strong] { background: var(--okbg); }
 .lesson-word[data-band=partial] { background: #fbefcf; }

@@ -1,7 +1,7 @@
 (function () {
   'use strict';
   const D = window.DATA, F = window.FSRS;
-  const RELEASE = 45;         // shown in the menu; goes up with the cache name in sw.js
+  const RELEASE = 46;         // shown in the menu; goes up with the cache name in sw.js
   const SENT_REST = 20 * 3600000;      // a sentence is not shown again within this time
   const TARGET_R = 0.85;      // aim to remember about 85% at the moment of review
   const DUE_THRESHOLD = 15;   // nothing new while this many parts are below target
@@ -986,7 +986,9 @@
     return b;
   }
   function showVocab(lessonOnly = false) {
-    const rows = lessonOnly ? lessonVocabRows(new Date()) : vocabWords().map(w => ({ w, dir: Math.random() < 0.5 ? 'zh' : 'en' }));
+    const rows = lessonOnly ? rankedLessonWords(new Date()).filter(row => row.availability === 'ready').slice(0, VOCAB_N)
+      : vocabWords().map(w => ({ w }));
+    rows.forEach(row => { row.dir ??= Math.random() < 0.5 ? 'zh' : 'en'; });
     if (!rows.length) return toast(lessonOnly ? 'No lesson words are available to test right now.' : 'No words to test right now.');
     const title = lessonOnly ? 'Chinese lesson vocab test' : 'vocab test';
     const started = Date.now();
@@ -1094,39 +1096,73 @@
     if (selfRating !== null) score = score * 0.25 + selfRating * 0.75;
     return { score, scores, selfRating };
   }
-  function lessonVocabRows(now) {
-    const candidates = [];
-    for (const lesson of lessonWords.values()) {
+  function rankedLessonWords(now) {
+    const candidates = Array.from(lessonWords.values(), lesson => {
       const record = K.w[lesson.w];
-      if (record?.drop || record?.want < 0) continue;
       const rest = record?.lessonQuizMiss ? LESSON_MISS_REST : SENT_REST;
-      if (record?.vt && now - record.vt < rest) continue;
+      const excluded = record?.drop || record?.want < 0;
+      const availability = excluded ? 'excluded' : record?.vt && now - record.vt < rest ? 'cooldown' : 'ready';
       const difficulty = lessonDifficulty(lesson);
       const { score, scores } = lessonFamiliarity(lesson, record, now, difficulty);
       const tests = record?.lessonTests || {};
-      const miss = part => tests[part]?.last === false ? lessonRecency(tests[part].answeredAt, now, 8) : 0;
+      const miss = part => tests[part]?.last === false ? lessonRecency(tests[part].answeredAt, now, 6) : 0;
+      const right = part => tests[part]?.last === true ? lessonRecency(tests[part].answeredAt, now, 18) : 0;
       const recentMiss = Math.max(miss('m'), miss('r'), 0.4 * Math.max(miss('s'), miss('t'), miss('u')));
       const newWord = Math.max(lessonRecency(Date.parse(lesson.date), now, 16), lessonRecency(record?.intro, now, 12));
+      const latestTest = Math.max(0, ...Object.values(tests).map(part => part.answeredAt));
       const emailError = Date.parse(lesson.usage?.lastError);
       const correctedAt = Math.max(Date.parse(lesson.usage?.lastCorrect) || 0,
         ...Object.values(tests).filter(part => part.last).map(part => part.answeredAt));
       const emailMiss = correctedAt <= emailError ? lessonRecency(emailError, now, 25) : 0;
 
-      // Review a recent miss first, then favour unfamiliar, newly introduced and difficult words.
-      const priority = 0.60 * (1 - score) + 0.45 * recentMiss + 0.32 * newWord * (1 - 0.7 * score)
-        + 0.19 * difficulty + 0.12 * emailMiss;
+      // Old grades gradually give way to the word's difficulty when deciding what to ask next.
+      const expectedNeed = 0.18 + 0.55 * difficulty;
+      const evidenceWeight = latestTest ? lessonRecency(latestTest, now, 20) : 0.75;
+      const need = expectedNeed + ((1 - score) - expectedNeed) * evidenceWeight;
+      const recentSuccess = Math.max(right('r'), 0.55 * right('m'), 0.4 * right('u'));
+      const priority = 0.47 * need + 0.39 * recentMiss + 0.37 * newWord * (1 - 0.7 * score)
+        + 0.48 * difficulty + 0.14 * emailMiss - 0.31 * recentSuccess - (record?.mark === 'easy' ? 0.65 : 0);
       const meaningNeed = 1 - (scores.m ?? score) + 0.5 * miss('m');
       const recallNeed = 1 - (scores.r ?? score) + 0.5 * miss('r');
       const dir = Math.abs(meaningNeed - recallNeed) > 0.08
-        ? (meaningNeed > recallNeed ? 'zh' : 'en') : (Math.random() < 0.5 ? 'zh' : 'en');
-      candidates.push({ w: lesson.w, lesson, dir, priority });
-    }
-    return shuffle(candidates).sort((a, b) => b.priority - a.priority).slice(0, VOCAB_N);
+        ? (meaningNeed > recallNeed ? 'zh' : 'en') : null;
+      return { w: lesson.w, lesson, dir, priority, availability };
+    });
+    return candidates.sort((a, b) => b.priority - a.priority || b.lesson.date.localeCompare(a.lesson.date));
   }
 
-  function refreshLessonScores() {
+  const lessonDateFormat = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+  const lessonDate = date => el('time', { datetime: date, text: lessonDateFormat.format(new Date(date + 'T00:00:00Z')) });
+
+  function arrangeLessonList(list, now) {
+    const rows = new Map(Array.from(list.querySelectorAll('.lesson-word'), row => [row.dataset.word, row]));
+    if (!rows.size) return;
+    const byPriority = !!st.lessonTestOrder;
+    const groups = byPriority ? new Map([['ready', []], ['cooldown', []], ['excluded', []]]) : new Map();
+    const entries = byPriority ? rankedLessonWords(now).map(row => [row.availability, row.w])
+      : [...lessonWords.values()].sort((a, b) => b.date.localeCompare(a.date)).map(lesson => [lesson.date, lesson.w]);
+    for (const [group, w] of entries) {
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group).push(rows.get(w));
+    }
+    const labels = { cooldown: 'Recently tested', excluded: 'Excluded from tests' };
+    const focused = list.contains(document.activeElement) ? document.activeElement : null;
+    list.toggleAttribute('data-test-order', byPriority);
+    const sections = [...groups].filter(([, words]) => words.length).map(([group, words]) => {
+      const heading = byPriority ? labels[group] : lessonDate(group);
+      return el('section', { class: byPriority ? 'lesson-review' : 'lesson-date', 'data-lesson-group': group },
+        heading ? el('h2', null, heading) : null, el('ol', null, words));
+    });
+    list.replaceChildren(...sections);
+    if (focused) focused.focus({ preventScroll: true });
+  }
+
+  function refreshLessonScores(reorder = false) {
     const now = new Date();
-    main.querySelectorAll('.lesson-word').forEach(row => {
+    const list = main.querySelector('.lesson-words');
+    if (!list) return;
+    if (reorder || st.lessonTestOrder) arrangeLessonList(list, now);
+    list.querySelectorAll('.lesson-word').forEach(row => {
       const w = row.dataset.word, r = K.w[w], entry = lessonWords.get(w);
       const { score, scores, selfRating } = lessonFamiliarity(entry, r, now, lessonDifficulty(entry));
       const tested = Object.entries(PARTS).filter(([p]) => scores[p] !== undefined)
@@ -1151,45 +1187,48 @@
   }
 
   function showLessonVocab() {
-    const groups = new Map();
-    for (const entry of lessonWords.values()) {
-      if (!groups.has(entry.date)) groups.set(entry.date, []);
-      groups.get(entry.date).push(entry);
-    }
-    const fmt = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
-    const sections = [...groups.keys()].sort().reverse().map(date => el('section', { class: 'lesson-date' },
-      el('h2', null, el('time', { datetime: date, text: fmt.format(new Date(date + 'T00:00:00Z')) })),
-      el('ol', null, groups.get(date).map(entry => {
-        const notes = entry.notes || [], info = { p: entry.p, g: entry.en };
-        const details = el('div', { class: 'lesson-details', id: 'lesson-details-' + entry.w, hidden: '' },
-          el('div', { class: 'lesson-score small' }),
-          notes.map(note => el('div', { class: 'lesson-note', text: note })));
-        const toggle = el('button', {
-          class: 'lesson-toggle', text: '⋯', title: notes.length ? 'Notes and rating' : 'Rating',
-          'aria-label': (notes.length ? 'Notes and rating for ' : 'Rating for ') + entry.w,
-          'aria-expanded': 'false', 'aria-controls': details.id,
-          onclick: () => {
-            details.hidden = !details.hidden;
-            toggle.setAttribute('aria-expanded', String(!details.hidden));
-          },
-        });
-        const hanzi = wordEl('button', entry.w, info, { class: 'lesson-hanzi', lang: 'zh-CN', text: entry.w }, e => {
-          const bounds = e.currentTarget.getBoundingClientRect();
-          wordMenu(entry.w, info, bounds.left, bounds.bottom);
-        });
-        return el('li', { class: 'lesson-word', 'data-word': entry.w },
-          el('div', { class: 'lesson-line' },
-            el('div', null, hanzi, ' ', el('span', { class: 'pinyin', text: entry.p }), ' · ', entry.en), toggle),
-          details);
-      }))));
+    const rows = [...lessonWords.values()].map(entry => {
+      const notes = entry.notes || [], info = { p: entry.p, g: entry.en };
+      const details = el('div', { class: 'lesson-details', id: 'lesson-details-' + entry.w, hidden: '' },
+        el('div', { class: 'lesson-score small' }),
+        el('div', { class: 'lesson-entry-date small muted' }, lessonDate(entry.date)),
+        notes.map(note => el('div', { class: 'lesson-note', text: note })));
+      const toggle = el('button', {
+        class: 'lesson-toggle', text: '⋯', title: notes.length ? 'Notes and rating' : 'Rating',
+        'aria-label': (notes.length ? 'Notes and rating for ' : 'Rating for ') + entry.w,
+        'aria-expanded': 'false', 'aria-controls': details.id,
+        onclick: () => {
+          details.hidden = !details.hidden;
+          toggle.setAttribute('aria-expanded', String(!details.hidden));
+        },
+      });
+      const hanzi = wordEl('button', entry.w, info, { class: 'lesson-hanzi', lang: 'zh-CN', text: entry.w }, e => {
+        const bounds = e.currentTarget.getBoundingClientRect();
+        wordMenu(entry.w, info, bounds.left, bounds.bottom);
+      });
+      return el('li', { class: 'lesson-word', 'data-word': entry.w },
+        el('div', { class: 'lesson-line' },
+          el('div', null, hanzi, ' ', el('span', { class: 'pinyin', text: entry.p }), ' · ', entry.en), toggle),
+        details);
+    });
+    const orderToggle = el('button', {
+      class: 'vlink', text: 'Test order', 'aria-pressed': String(!!st.lessonTestOrder), onclick: () => {
+        st.lessonTestOrder = !st.lessonTestOrder;
+        save();
+        orderToggle.setAttribute('aria-pressed', String(st.lessonTestOrder));
+        refreshLessonScores(true);
+      },
+    });
     vocabScreen('', el('div', { class: 'lesson-header' },
       el('h1', { text: 'Chinese lesson vocab' }),
       el('div', { class: 'vocabbar' },
+        rows.length ? orderToggle : null,
         el('button', { class: 'vlink', text: 'Chinese lesson vocab test', onclick: () => showVocab(true) }),
         el('button', { class: 'vlink', text: 'Back to practice', onclick: backFromVocab }))),
-      sections.length ? sections : el('p', { text: 'No lesson vocabulary in the downloaded word data.' }));
+      rows.length ? el('div', { class: 'lesson-words' }, el('ol', null, rows))
+        : el('p', { text: 'No lesson vocabulary in the downloaded word data.' }));
     idle = 'lessons';
-    refreshLessonScores();
+    refreshLessonScores(true);
   }
 
   // the words currently being learned, checked, or waiting to be taught: a list to mark
