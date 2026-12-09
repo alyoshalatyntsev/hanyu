@@ -242,6 +242,11 @@ button.vlink:hover { color: var(--fg); }
 .lesson-word[data-band=strong] { background: var(--okbg); }
 .lesson-word[data-band=partial] { background: #fbefcf; }
 .lesson-word[data-band=weak] { background: var(--badbg); }
+.lesson-word[data-band] {
+  background: color-mix(in oklab,
+    color-mix(in oklab, var(--badbg), #fbefcf clamp(0%, calc(var(--lesson-familiarity) * 2), 100%)),
+    var(--okbg) clamp(0%, calc(var(--lesson-familiarity) * 2 - 100%), 100%));
+}
 .lesson-line { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 4px; overflow-wrap: anywhere; }
 .lesson-hanzi, .lesson-toggle { padding: 0; border: 0; background: transparent; cursor: pointer; }
 .lesson-hanzi { font: 16px/1.1 var(--zh); color: var(--fg); }

@@ -1,7 +1,7 @@
 (function () {
   'use strict';
   const D = window.DATA, F = window.FSRS;
-  const RELEASE = 44;         // shown in the menu; goes up with the cache name in sw.js
+  const RELEASE = 45;         // shown in the menu; goes up with the cache name in sw.js
   const SENT_REST = 20 * 3600000;      // a sentence is not shown again within this time
   const TARGET_R = 0.85;      // aim to remember about 85% at the moment of review
   const DUE_THRESHOLD = 15;   // nothing new while this many parts are below target
@@ -162,6 +162,7 @@
     if (okay) ev = Object.assign({}, ev, { res: okay.res, verdict: 'right', sres: ev.sid ? 'good' : ev.sres });
     const res = ev.res || {};
     const gradedLesson = lessonWords.has(ev.w) && Object.values(res).some(o => typeof o.ok === 'boolean' && o.how !== 'implied');
+    const answeredAt = +new Date(ev.t);
     K.nAns++;
     // slow for you: more than three times your usual time for this kind of question (and not a long pause away from it)
     const times = K.ms[ev.type] || (K.ms[ev.type] = []);
@@ -190,14 +191,17 @@
       // Keep the last graded card available even if a later lookup or mark
       // changes the scheduler's current card for this part.
       if (gradedLesson && typeof o.ok === 'boolean') {
-        (r.lessonTests ||= {})[p] = { ...part, card: { ...part.card } };
+        (r.lessonTests ||= {})[p] = { ...part, card: { ...part.card }, answeredAt };
       }
     });
     // In play, and out of it. A word leaves play when you have typed it right twice in a sitting, at least eight
     // questions apart (once, if you typed it right before it was ever taught). It is "known" when typed right on a
     // second day. Missing its recall puts it back in play.
     r.started = true; r.lastAns = +time; r.lastN = K.nAns; r.lastOk = ev.verdict === 'right';
-    if (ev.type === 'vocabMean' || ev.type === 'vocabWord') r.vt = +new Date(ev.t);
+    if (ev.type === 'vocabMean' || ev.type === 'vocabWord') {
+      r.vt = answeredAt;
+      if (lessonWords.has(ev.w)) r.lessonQuizMiss = gradedLesson && Object.values(res).some(o => o.ok === false);
+    }
     if (res.r && res.r.how === 'typed') {
       if (res.r.ok) {
         r.rr = (r.rr || []).concat([{ n: K.nAns, d: day }]);
@@ -941,11 +945,10 @@
   // like any other, so it moves what the app thinks you know: Chinese to English tests the meaning, English to Chinese
   // tests recall. A word met here for the first time is found out by it: typed right, it counts as known already.
   const VOCAB_N = 16;
-  function vocabWords(lessonOnly = false) {
+  function vocabWords() {
     // Not words of HSK 1 and 2: too easy (什么). A vague meaning (掉: "after a verb: completion, removal") stays in; each
     // English-to-Chinese row has a hint for it.
-    const testable = w => lessonOnly ? lessonWords.has(w) : byWord[w].lv >= 3;
-    const now = Date.now(), fresh = w => byWord[w] && testable(w) && !(K.w[w] && K.w[w].drop) && !(K.w[w] && K.w[w].vt && now - K.w[w].vt < SENT_REST);
+    const now = Date.now(), fresh = w => byWord[w] && byWord[w].lv >= 3 && !(K.w[w] && K.w[w].drop) && !(K.w[w] && K.w[w].vt && now - K.w[w].vt < SENT_REST);
     const want = w => (K.w[w] ? K.w[w].want || 0 : 0);
     const pick = [], add = (list, n) => { for (const w of list) { if (n <= 0) break; if (fresh(w) && !pick.includes(w)) { pick.push(w); n--; } } };
     const all = Object.keys(K.w);
@@ -954,11 +957,7 @@
     add(all.filter(w => want(w) > 0 && ['untouched', 'assumed', 'beyond'].includes(status(w))).sort(() => Math.random() - 0.5), 4);
     add(all.filter(w => ['learning', 'wait'].includes(status(w))).sort(() => Math.random() - 0.5), 5);
     add(all.filter(w => ['known', 'resting'].includes(status(w))).sort((a, b) => partR(a, 'm', new Date()) - partR(b, 'm', new Date())), 3);
-    if (lessonOnly) {
-      add(shuffle([...lessonWords.keys()].filter(w => want(w) >= 0)), VOCAB_N - pick.length);
-    } else {
-      add(order.filter(x => status(x.w) === 'untouched' && want(x.w) >= 0).map(x => x.w), VOCAB_N - pick.length);
-    }
+    add(order.filter(x => status(x.w) === 'untouched' && want(x.w) >= 0).map(x => x.w), VOCAB_N - pick.length);
     return pick.slice(0, VOCAB_N).sort(() => Math.random() - 0.5);
   }
   const enWords = text => new Set(text.toLowerCase().replace(/\(.*?\)/g, ' ').split(/[^a-z]+/).filter(t => t.length > 1 && !SMALL.has(t)).map(t => t.replace(/(ing|ed|ly|es|s)$/, '')));
@@ -987,9 +986,7 @@
     return b;
   }
   function showVocab(lessonOnly = false) {
-    const rows = vocabWords(lessonOnly).map(w => ({
-      w, lesson: lessonOnly ? lessonWords.get(w) : null, dir: Math.random() < 0.5 ? 'zh' : 'en'
-    }));
+    const rows = lessonOnly ? lessonVocabRows(new Date()) : vocabWords().map(w => ({ w, dir: Math.random() < 0.5 ? 'zh' : 'en' }));
     if (!rows.length) return toast(lessonOnly ? 'No lesson words are available to test right now.' : 'No words to test right now.');
     const title = lessonOnly ? 'Chinese lesson vocab test' : 'vocab test';
     const started = Date.now();
@@ -1059,49 +1056,96 @@
     onEnter = null;
   }
 
-  function estimateLessonRecall(entry, now) {
-    const word = byWord[entry.w], { correct = 0, errors = 0, lookup = 0 } = entry.usage || {};
-    // HSK bands approximate difficulty. A word outside HSK may still be an
-    // easy compound, so length and patterns apply regardless of band.
-    const difficulty = word.lv > D.dataLevel ? 18 : (word.lv - 1) * 5;
-    const complexity = Math.min(16, Math.max(0, entry.w.replaceAll('…', '').length - 1) * 4)
-      + (entry.w.includes('…') ? 6 : 0) + (entry.p.includes(' / ') ? 3 : 0);
-    const lessonAge = Math.max(0, (latestLesson - Date.parse(entry.date)) / 86400000);
+  const LESSON_DAY = 86400000;
+  const LESSON_MISS_REST = 3600000;
+  function lessonRecency(at, now, halfLife) {
+    return at > 0 ? 2 ** (-Math.max(0, now - at) / (halfLife * LESSON_DAY)) : 0;
+  }
+  function lessonDifficulty(entry) {
+    const word = byWord[entry.w], levels = D.dataLevel || 6;
+    const chars = entry.w.match(/\p{Script=Han}/gu) || [];
+    const band = word.lv <= levels ? (word.lv - 1) / Math.max(1, levels - 1) : 0.55;
+    const length = Math.min(0.2, Math.max(0, chars.length - 1) * 0.05);
+    return Math.min(1, band * 0.8 + length + (entry.w.includes('…') ? 0.12 : 0) + (entry.p.includes(' / ') ? 0.04 : 0));
+  }
+  function lessonFamiliarity(entry, record, now, difficulty) {
+    const scores = {};
+    for (const [part, card] of Object.entries(record?.lessonTests || {})) {
+      const retention = retr(card, now);
+      const accuracy = (card.right + 1) / (card.right + card.wrong + 2);
+      // A miss still signals weak recall, with some credit for earlier correct answers.
+      scores[part] = card.last === false ? Math.min(retention, 0.2 + 0.3 * accuracy) : retention * (0.85 + 0.15 * accuracy);
+    }
+    const measured = [scores.m, scores.r].filter(score => score !== undefined);
+    if (measured.length) return { score: Math.min(...measured), scores };
+    if (Object.keys(scores).length) return { score: Math.min(...Object.values(scores)), scores };
+
+    const { correct = 0, errors = 0, lookup = 0 } = entry.usage || {};
+    const lessonAge = Math.max(0, (latestLesson - Date.parse(entry.date)) / LESSON_DAY);
     // Older lessons have had more opportunity to consolidate through this
     // review. After the review, estimates fade until there is actual practice.
     const consolidation = Math.min(13, lessonAge / 6);
-    const elapsed = Math.max(0, (now - latestLesson) / 86400000);
+    const elapsed = Math.max(0, (now - latestLesson) / LESSON_DAY);
     const fading = Math.min(20, elapsed / 7);
     const homework = Math.min(28, correct * 9) - Math.min(30, errors * 13 + lookup * 7);
-    const familiarity = 72 - difficulty - complexity + consolidation - fading + homework;
-    return Math.max(15, Math.min(90, familiarity)) / 100;
+    const familiarity = 72 - 38 * difficulty + consolidation - fading + homework;
+    let score = Math.max(15, Math.min(90, familiarity)) / 100;
+    const selfRating = record?.mark === 'easy' ? partR(entry.w, 'r', now) : record?.mark === 'unknown' ? 0.3 : null;
+    if (selfRating !== null) score = score * 0.25 + selfRating * 0.75;
+    return { score, scores, selfRating };
+  }
+  function lessonVocabRows(now) {
+    const candidates = [];
+    for (const lesson of lessonWords.values()) {
+      const record = K.w[lesson.w];
+      if (record?.drop || record?.want < 0) continue;
+      const rest = record?.lessonQuizMiss ? LESSON_MISS_REST : SENT_REST;
+      if (record?.vt && now - record.vt < rest) continue;
+      const difficulty = lessonDifficulty(lesson);
+      const { score, scores } = lessonFamiliarity(lesson, record, now, difficulty);
+      const tests = record?.lessonTests || {};
+      const miss = part => tests[part]?.last === false ? lessonRecency(tests[part].answeredAt, now, 8) : 0;
+      const recentMiss = Math.max(miss('m'), miss('r'), 0.4 * Math.max(miss('s'), miss('t'), miss('u')));
+      const newWord = Math.max(lessonRecency(Date.parse(lesson.date), now, 16), lessonRecency(record?.intro, now, 12));
+      const emailError = Date.parse(lesson.usage?.lastError);
+      const correctedAt = Math.max(Date.parse(lesson.usage?.lastCorrect) || 0,
+        ...Object.values(tests).filter(part => part.last).map(part => part.answeredAt));
+      const emailMiss = correctedAt <= emailError ? lessonRecency(emailError, now, 25) : 0;
+
+      // Review a recent miss first, then favour unfamiliar, newly introduced and difficult words.
+      const priority = 0.60 * (1 - score) + 0.45 * recentMiss + 0.32 * newWord * (1 - 0.7 * score)
+        + 0.19 * difficulty + 0.12 * emailMiss;
+      const meaningNeed = 1 - (scores.m ?? score) + 0.5 * miss('m');
+      const recallNeed = 1 - (scores.r ?? score) + 0.5 * miss('r');
+      const dir = Math.abs(meaningNeed - recallNeed) > 0.08
+        ? (meaningNeed > recallNeed ? 'zh' : 'en') : (Math.random() < 0.5 ? 'zh' : 'en');
+      candidates.push({ w: lesson.w, lesson, dir, priority });
+    }
+    return shuffle(candidates).sort((a, b) => b.priority - a.priority).slice(0, VOCAB_N);
   }
 
   function refreshLessonScores() {
     const now = new Date();
     main.querySelectorAll('.lesson-word').forEach(row => {
-      const w = row.dataset.word, r = K.w[w];
-      const scores = Object.entries(PARTS).filter(([p]) => r?.lessonTests?.[p])
-        .map(([p, name]) => [name, ratedR(r.lessonTests[p], now)]);
-      let score, label;
-      if (scores.length) {
-        score = Math.min(...scores.map(([, chance]) => chance));
-        label = 'Tested · ' + scores.map(([name, chance]) => name + ' ' + Math.round(100 * chance) + '%').join(' · ');
+      const w = row.dataset.word, r = K.w[w], entry = lessonWords.get(w);
+      const { score, scores, selfRating } = lessonFamiliarity(entry, r, now, lessonDifficulty(entry));
+      const tested = Object.entries(PARTS).filter(([p]) => scores[p] !== undefined)
+        .map(([p, name]) => name + ' ' + Math.round(100 * scores[p]) + '%');
+      const percent = Math.round(100 * score) + '%';
+      let label;
+      if (tested.length) {
+        label = 'Tested familiarity ' + percent + ' · ' + tested.join(' · ');
       } else {
-        const entry = lessonWords.get(w);
-        score = estimateLessonRecall(entry, now);
-        const selfRating = r?.mark === 'easy' ? partR(w, 'r', now) : r?.mark === 'unknown' ? 0.3 : null;
-        if (selfRating !== null) score = score * 0.25 + selfRating * 0.75;
-        score = Math.round(score * 20) / 20;
         const { correct = 0, errors = 0, lookup = 0 } = entry.usage || {};
         const evidence = [correct ? correct + ' correct' : '',
           errors ? errors + (errors === 1 ? ' error' : ' errors') : '',
           lookup ? lookup + (lookup === 1 ? ' lookup or recall note' : ' lookups or recall notes') : ''].filter(Boolean);
-        label = 'Estimated familiarity ' + Math.round(100 * score) + '%';
+        label = 'Estimated familiarity ' + percent;
         if (selfRating !== null) label += ' · Marked ' + r.mark;
         if (evidence.length) label += ' · Email evidence · ' + evidence.join(' · ');
       }
       row.dataset.band = score >= TARGET_R ? 'strong' : score >= 0.5 ? 'partial' : 'weak';
+      row.style.setProperty('--lesson-familiarity', score * 100 + '%');
       row.querySelector('.lesson-score').textContent = label + (r?.drop ? ' · Hidden from practice' : '');
     });
   }
