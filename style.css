@@ -230,6 +230,19 @@ button.vlink:hover { color: var(--fg); }
 .connecting { text-align: center; margin-top: 30vh; }
 .under.vocabbar { margin-top: 14px; }
 .under button.vocabbtn, .under button.addbtn { color: var(--fg); }
+.under.vocabbar button { height: auto; min-height: 44px; }
+.under.vocabbar button:nth-child(n+3) { border-top: 1px solid var(--line); }
+.under.vocabbar button:nth-child(odd) { border-left: 0; }
+.lesson-date h2 { font-size: 19px; margin: 26px 0 8px; }
+.lesson-date ol { padding-left: 2.8em; margin: 0; }
+.lesson-word { padding: 8px 12px; margin-bottom: 3px; border-radius: 6px; background: var(--unkbg); }
+.lesson-word[data-band=strong] { background: var(--okbg); }
+.lesson-word[data-band=partial] { background: #fbefcf; }
+.lesson-word[data-band=weak] { background: var(--badbg); }
+.lesson-hanzi { font: 24px var(--zh); margin-right: 6px; padding: 0; border: 0; color: var(--fg); background: transparent; cursor: pointer; }
+.lesson-score { color: var(--unk); }
+.lesson-note { white-space: pre-line; overflow-wrap: anywhere; font-size: 14px; margin-top: 5px; }
+.lesson-word summary { font-size: 13px; margin-top: 5px; cursor: pointer; }
 .addlist { margin-top: 12px; line-height: 1.9; }
 .addlist .zh { font-size: 18px; }
 .under2 { display: grid; grid-template-columns: 1fr 1.3fr 1fr; align-items: center; margin-top: 4px; }

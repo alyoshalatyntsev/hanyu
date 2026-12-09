@@ -1,7 +1,7 @@
 (function () {
   'use strict';
   const D = window.DATA, F = window.FSRS;
-  const RELEASE = 41;         // shown in the menu; goes up with the cache name in sw.js
+  const RELEASE = 42;         // shown in the menu; goes up with the cache name in sw.js
   const SENT_REST = 20 * 3600000;      // a sentence is not shown again within this time
   const TARGET_R = 0.85;      // aim to remember about 85% at the moment of review
   const DUE_THRESHOLD = 15;   // nothing new while this many parts are below target
@@ -15,6 +15,7 @@
 
   const words = D.words, S = D.sentences, byWord = {};
   words.forEach((w, i) => { byWord[w.w] = w; w.i = i; });
+  const lessonWords = new Map((D.lessonVocab || []).filter(entry => byWord[entry.w]).map(entry => [entry.w, entry]));
   const targets = words.filter(w => w.lv === D.level);
   // order for finding out and teaching: level-4 words that have sentences first, each group in the list's frequency order
   const order = targets.filter(w => w.s.length).concat(targets.filter(w => !w.s.length));
@@ -237,10 +238,12 @@
     hardRefs = new Set(events.filter(e => e.k === 'hard' && !undone.has(e.id)).map(e => e.ref));      // right answers you said were hard
     okayRefs = new Map(events.filter(e => e.k === 'okay' && !undone.has(e.id)).map(e => [e.ref, e]));     // answers you said were basically right
     events.forEach(e => { if (!undone.has(e.id)) apply(e); });
+    if (idle === 'lessons') refreshLessonScores();
   }
   function log(ev) {
     ev.t = new Date().toISOString(); ev.id = st.dev + '-' + (++st.seq); ev.dev = st.dev; ev.tz = new Date().getTimezoneOffset();
     events.push(ev); apply(ev); save();
+    if (idle === 'lessons' && ev.k === 'mark') refreshLessonScores();
     persist([ev]); syncSoon();
     return ev;
   }
@@ -819,7 +822,9 @@
       el('button', { class: 'qlink', title: 'Simple questions for the next half hour', text: '‹ simpler', onclick: () => nudgeEase(1) }),
       el('button', { class: 'qlink', title: 'Complex questions and more reading for the next half hour', text: 'more complex ›', onclick: () => nudgeEase(-1) })),
     el('div', { class: 'under two vocabbar' }, el('button', { class: 'vocabbtn', text: 'Vocab test', onclick: () => showVocab() }),
-      el('button', { class: 'addbtn', text: '+ word to learn', onclick: () => showAddWord() }))];
+      el('button', { class: 'addbtn', text: '+ word to learn', onclick: () => showAddWord() }),
+      el('button', { class: 'vocabbtn', text: 'Chinese lesson vocab', onclick: showLessonVocab }),
+      el('button', { class: 'vocabbtn', text: 'Chinese lesson vocab test', onclick: () => showVocab(true) }))];
 
   let sortTouched = false;
   function showSort(batch) {
@@ -896,10 +901,10 @@
   // like any other, so it moves what the app thinks you know: Chinese to English tests the meaning, English to Chinese
   // tests recall. A word met here for the first time is found out by it: typed right, it counts as known already.
   const VOCAB_N = 16;
-  function vocabWords() {
+  function vocabWords(lessonOnly = false) {
     // Not words of HSK 1 and 2: too easy (什么). A vague meaning (掉: "after a verb: completion, removal") stays in; each
     // English-to-Chinese row has a hint for it.
-    const testable = w => byWord[w].lv >= 3;
+    const testable = w => lessonOnly ? lessonWords.has(w) : byWord[w].lv >= 3;
     const now = Date.now(), fresh = w => byWord[w] && testable(w) && !(K.w[w] && K.w[w].drop) && !(K.w[w] && K.w[w].vt && now - K.w[w].vt < SENT_REST);
     const want = w => (K.w[w] ? K.w[w].want || 0 : 0);
     const pick = [], add = (list, n) => { for (const w of list) { if (n <= 0) break; if (fresh(w) && !pick.includes(w)) { pick.push(w); n--; } } };
@@ -909,7 +914,11 @@
     add(all.filter(w => want(w) > 0 && ['untouched', 'assumed', 'beyond'].includes(status(w))).sort(() => Math.random() - 0.5), 4);
     add(all.filter(w => ['learning', 'wait'].includes(status(w))).sort(() => Math.random() - 0.5), 5);
     add(all.filter(w => ['known', 'resting'].includes(status(w))).sort((a, b) => partR(a, 'm', new Date()) - partR(b, 'm', new Date())), 3);
-    add(order.filter(x => status(x.w) === 'untouched' && want(x.w) >= 0).map(x => x.w), VOCAB_N - pick.length);
+    if (lessonOnly) {
+      add(shuffle([...lessonWords.keys()].filter(w => want(w) >= 0)), VOCAB_N - pick.length);
+    } else {
+      add(order.filter(x => status(x.w) === 'untouched' && want(x.w) >= 0).map(x => x.w), VOCAB_N - pick.length);
+    }
     return pick.slice(0, VOCAB_N).sort(() => Math.random() - 0.5);
   }
   const enWords = text => new Set(text.toLowerCase().replace(/\(.*?\)/g, ' ').split(/[^a-z]+/).filter(t => t.length > 1 && !SMALL.has(t)).map(t => t.replace(/(ing|ed|ly|es|s)$/, '')));
@@ -926,21 +935,25 @@
   function markChinese(answer, w) {
     const v = normZh(answer);
     if (!v) return null;
-    if (v === w) return 'right';
+    if (v === normZh(w)) return 'right';
     if ((byWord[v] && overlaps(byWord[v], byWord[w])) || (v.length > 1 && (v.includes(w) || w.includes(v)))) return 'unsure';
     return 'wrong';
   }
   // a hint on an English-to-Chinese row: the first pinyin letter of the word; using it is recorded
   function vocabHint(r) {
-    const word = byWord[r.w], first = ((word.n && word.n[0]) || (word.p && word.p[0]) || '').trim()[0] || '';
+    const word = byWord[r.w], first = letters(r.lesson?.p || (word.n && word.n[0]) || (word.p && word.p[0]) || '')[0];
     if (!first) return null;
     const b = el('button', { class: 'hint vhint', text: 'hint', onclick: () => { r.hint = true; b.replaceWith(el('span', { class: 'vhinted' }, 'pinyin starts with ', el('b', { text: first.toLowerCase() }))); } });
     return b;
   }
-  function showVocab() {
+  function showVocab(lessonOnly = false) {
+    const rows = vocabWords(lessonOnly).map(w => ({
+      w, lesson: lessonOnly ? lessonWords.get(w) : null, dir: Math.random() < 0.5 ? 'zh' : 'en'
+    }));
+    if (!rows.length) return toast(lessonOnly ? 'No lesson words are available to test right now.' : 'No words to test right now.');
     current = null; idle = null;
-    const rows = vocabWords().map(w => ({ w, dir: Math.random() < 0.5 ? 'zh' : 'en' }));      // zh: Chinese shown, write English
-    if (!rows.length) return toast('No words to test right now.');
+    const title = lessonOnly ? 'Chinese lesson vocab test' : 'vocab test';
+    const leave = lessonOnly ? showLessonVocab : advance;
     const started = Date.now();
     const table = el('div', { class: 'vt' }, el('div', { class: 'vrow head' }, el('span', { text: '' }), el('span', { text: 'Your answer' }), el('span', { class: 'c', text: "don't know" })));
     rows.forEach(r => {
@@ -949,7 +962,7 @@
       r.idk = el('input', { type: 'checkbox', title: "I don't know" });
       r.idk.addEventListener('change', () => { r.inp.disabled = r.idk.checked; });
       r.row = el('div', { class: 'vrow', 'data-word': r.w, 'data-dir': r.dir },
-        r.dir === 'zh' ? wordEl('span', r.w, null, { class: 'q zh', text: r.w }, () => {}, true) : el('span', { class: 'q en' }, word.short, vocabHint(r)),
+        r.dir === 'zh' ? wordEl('span', r.w, null, { class: 'q zh', text: r.w }, () => {}, true) : el('span', { class: 'q en' }, r.lesson?.en || word.short, vocabHint(r)),
         r.inp, el('label', { class: 'c' }, r.idk));
       table.append(r.row);
     });
@@ -957,12 +970,14 @@
       r.cell.className = 'vmark ' + r.mark;
       r.cell.textContent = { right: '✓', hard: '✓ hard', wrong: '✗', unsure: '?', idk: '✗' }[r.mark];
     };
-    const vfb = feedbackBits(() => ({ step: 'vocab test', ws: rows.map(r => r.w) }));
+    const vfb = feedbackBits(() => ({ step: title, ws: rows.map(r => r.w) }));
     const check = () => {
       rows.forEach(r => {
         const a = r.inp.value.trim();
         r.ans = r.idk.checked ? '' : a;
-        r.auto = r.idk.checked || !a ? 'idk' : r.dir === 'zh' ? markEnglish(a, byWord[r.w]) : markChinese(a, r.w);
+        const word = byWord[r.w];
+        const meanings = r.lesson ? { def: word.def, items: word.items.concat(r.lesson.en.split('; ')) } : word;
+        r.auto = r.idk.checked || !a ? 'idk' : r.dir === 'zh' ? markEnglish(a, meanings) : markChinese(a, r.w);
         r.mark = r.auto;
         r.inp.disabled = true; r.idk.disabled = true;
         r.cell = el('button', { class: 'vmark', title: 'Tap to change' });
@@ -970,9 +985,8 @@
         const cycle = r.auto === 'unsure' ? ['unsure', 'right', 'hard', 'wrong'] : r.auto === 'right' ? ['right', 'hard', 'wrong'] : [r.auto, 'right', 'hard'];
         r.cell.addEventListener('click', () => { r.mark = cycle[(cycle.indexOf(r.mark) + 1) % cycle.length]; draw(r); });
         draw(r);
-        const word = byWord[r.w];
         r.row.lastChild.replaceWith(r.cell);
-        r.row.after(el('div', { class: 'vans small' }, wordEl('span', r.w, null, { class: 'zh', text: r.w }), '  ', el('span', { class: 'pinyin', text: readings(r.w) }), '  ' + word.short));
+        r.row.after(el('div', { class: 'vans small' }, wordEl('span', r.w, null, { class: 'zh', text: r.w }), '  ', el('span', { class: 'pinyin', text: r.lesson?.p || readings(r.w) }), '  ' + (r.lesson?.en || word.short)));
       });
       const n = k => rows.filter(r => r.mark === k).length;
       ok.replaceWith(el('div', { class: 'muted small', text: 'Tap a mark to change it: ✓, ✓ hard (right but it took effort), ✗. ' + n('right') + ' right, ' + (n('wrong') + n('idk')) + ' not, ' + n('unsure') + ' for you to decide (?).' }),
@@ -989,17 +1003,68 @@
         if (ok) right++; else not++;
         const t = r.dir === 'zh' ? 'vocabMean' : 'vocabWord';
         log({ k: 'ans', w: r.w, type: t, part: TASK[t].part, reason: before.stage === 'none' && !before.started ? 'findout' : null, sid: null, verdict: ok ? 'right' : 'wrong', res,
-          ans: r.ans, shown: r.dir === 'zh' ? r.w : byWord[r.w].short, hint: !!r.hint, auto: r.auto, fixed: r.mark !== r.auto && !(r.mark === 'hard' && r.auto === 'right'), hard: r.mark === 'hard', idk: r.auto === 'idk' && !ok, ms,
+          ans: r.ans, shown: r.dir === 'zh' ? r.w : (r.lesson?.en || byWord[r.w].short), hint: !!r.hint, auto: r.auto, fixed: r.mark !== r.auto && !(r.mark === 'hard' && r.auto === 'right'), hard: r.mark === 'hard', idk: r.auto === 'idk' && !ok, ms,
           prior: !before.intro && before.stage === 'none' && !before.started && !r.hint, p: +pRight(r.w, t, new Date()).toFixed(3), vt: true });
       });
       st.counter += rows.length; save();
       toast('Vocab test saved: ' + right + ' right, ' + not + ' not.');
-      advance();
+      leave();
     };
     const ok = el('button', { class: 'primary', text: 'OK', onclick: check });
-    screen('vocab test', el('div', { class: 'prompt', text: 'Write the English for the Chinese, and the Chinese for the English. Tick "don\'t know" rather than guess.' }),
-      table, ok, el('button', { class: 'vlink', text: 'Back to practice', onclick: advance }));
+    screen(title, el('div', { class: 'prompt', text: 'Write the English for the Chinese, and the Chinese for the English. Tick "don\'t know" rather than guess.' }),
+      table, ok, el('button', { class: 'vlink', text: lessonOnly ? 'Back to lesson vocab' : 'Back to practice', onclick: leave }));
     onEnter = null;
+  }
+
+  function refreshLessonScores() {
+    const now = new Date();
+    main.querySelectorAll('.lesson-word').forEach(row => {
+      const w = row.dataset.word, r = K.w[w];
+      const scores = [['m', 'Meaning'], ['r', 'Recall'], ['u', 'Use']].filter(([p]) => r?.parts[p])
+        .map(([p, name]) => [name, partR(w, p, now)]);
+      let band = 'unrated', label = 'Not assessed';
+      if (scores.length) {
+        const weakest = Math.min(...scores.map(([, chance]) => chance));
+        band = weakest >= TARGET_R ? 'strong' : weakest >= 0.5 ? 'partial' : 'weak';
+        label = scores.map(([name, chance]) => name + ' ' + Math.round(100 * chance) + '%').join(' · ');
+      } else if (r?.mark === 'unknown') {
+        band = 'weak'; label = 'Marked unknown';
+      } else if (r?.intro) {
+        label = 'Introduced';
+      }
+      row.dataset.band = band;
+      row.querySelector('.lesson-score').textContent = label + (r?.drop ? ' · Hidden from practice' : '');
+    });
+  }
+
+  function showLessonVocab() {
+    current = null; idle = 'lessons';
+    const groups = new Map();
+    for (const entry of lessonWords.values()) {
+      if (!groups.has(entry.date)) groups.set(entry.date, []);
+      groups.get(entry.date).push(entry);
+    }
+    const fmt = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+    const sections = [...groups.keys()].sort().reverse().map(date => el('section', { class: 'lesson-date' },
+      el('h2', null, el('time', { datetime: date, text: fmt.format(new Date(date + 'T00:00:00Z')) })),
+      el('ol', null, groups.get(date).map(entry => {
+        const notes = entry.notes || [];
+        return el('li', { class: 'lesson-word', 'data-word': entry.w },
+          wordEl('button', entry.w, { p: entry.p, g: entry.en }, { class: 'lesson-hanzi', lang: 'zh-CN', text: entry.w }, e => {
+            const bounds = e.currentTarget.getBoundingClientRect();
+            wordMenu(entry.w, { p: entry.p, g: entry.en }, bounds.left, bounds.bottom);
+          }), ' ',
+          el('span', { class: 'pinyin', text: entry.p }),
+          el('div', { text: entry.en }), el('div', { class: 'lesson-score small muted' }),
+          notes.length ? el('div', { class: 'lesson-note', text: notes[0] }) : null,
+          notes.length > 1 ? el('details', null, el('summary', { text: 'More notes (' + (notes.length - 1) + ')' }),
+            notes.slice(1).map(note => el('div', { class: 'lesson-note', text: note }))) : null);
+      }))));
+    screen('', el('h1', { text: 'Chinese lesson vocab' }),
+      el('button', { class: 'plain', text: 'Chinese lesson vocab test', onclick: () => showVocab(true) }),
+      el('button', { class: 'vlink', text: 'Back to practice', onclick: advance }),
+      sections.length ? sections : el('p', { text: 'No lesson vocabulary in the downloaded word data.' }));
+    refreshLessonScores();
   }
 
   // the words currently being learned, checked, or waiting to be taught: a list to mark
@@ -1973,6 +2038,8 @@
     const qw = current && current.word && byWord[current.word] && !(K.w[current.word] && K.w[current.word].drop) ? current.word : null;
     const panel = el('div', { class: 'panel' },
       el('button', { class: 'plain', text: 'Close', onclick: () => { $('menu').hidden = true; } }),
+      el('button', { class: 'plain', text: 'Chinese lesson vocab', onclick: () => { $('menu').hidden = true; showLessonVocab(); } }),
+      el('button', { class: 'plain', text: 'Chinese lesson vocab test', onclick: () => { $('menu').hidden = true; showVocab(true); } }),
       qw ? el('button', { class: 'plain', text: "I don't want to learn " + qw, onclick: () => {
         $('menu').hidden = true;
         log({ k: 'mark', w: qw, v: 'nowant', src: 'menu' });
@@ -2022,7 +2089,7 @@
   $('menu').addEventListener('click', e => { if (e.target === $('menu')) $('menu').hidden = true; });
 
   document.body.classList.toggle('noglosses', !st.glosses);
-  let idle = null;      // 'sort' | 'done' while a screen is up that newly arrived events could make stale
+  let idle = null;      // screens that can be refreshed when study history changes
   onMerged = () => { if (idle === 'done' || (idle === 'sort' && !sortTouched)) advance(); };
   function describeDevice() {
     const ua = navigator.userAgent;
