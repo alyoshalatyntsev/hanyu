@@ -2,7 +2,7 @@
   'use strict';
   const D = window.DATA, F = window.FSRS, forecasts = window.HanyuForecast;
   const openedAt = Date.now();
-  const RELEASE = 53;         // shown in the menu; goes up with the cache name in sw.js
+  const RELEASE = 54;         // shown in the menu; goes up with the cache name in sw.js
   const SENT_REST = 20 * 3600000;      // a sentence is not shown again within this time
   const TARGET_R = 0.85;      // aim to remember about 85% at the moment of review
   const DUE_THRESHOLD = 15;   // nothing new while this many parts are below target
@@ -179,7 +179,7 @@
     }
     if (ev.k !== 'ans') return;
     const okay = okayRefs.get(ev.id);      // "Basically right": counted as the right answer it would have been
-    if (okay) ev = Object.assign({}, ev, { res: okay.res, verdict: 'right', sres: ev.sid ? 'good' : ev.sres });
+    if (okay) ev = { ...ev, res: okay.res, verdict: 'right', idk: false, sres: ev.sid ? 'good' : ev.sres };
     const res = ev.res || {};
     const gradedLesson = lessonWords.has(ev.w) && Object.values(res).some(o => typeof o.ok === 'boolean' && o.how !== 'implied');
     const answeredAt = +new Date(ev.t);
@@ -320,7 +320,7 @@
     if (hsk && ['ans', 'mark', 'look'].includes(ev.k)) hsk.model = null;
     if (idle === 'hsk' && ev.k === 'mark') refreshHskScores();
     persist([ev]).then(saved => {
-      if (ev.hsk && hsk?.receipt?.id === ev.id) {
+      if (hsk?.receipt?.id === ev.id) {
         hsk.receipt.local = saved;
         updateHskReceipt();
       } else if (!saved) toast('Could not save this action on the device.');
@@ -1221,7 +1221,8 @@
   const hskPct = (w, skill) => pct(hskModel().score(w, skill).p);
 
   function showModels() {
-    const { groups } = predictors(), byId = new Map(events.map(e => [e.id, e]));
+    let groups = predictors().groups;
+    const byId = new Map(events.map(e => [e.id, e]));
     const task = current, paused = Date.now();
     const dialog = el('dialog', { class: 'models', 'aria-label': 'Prediction models', onclose: () => {
       if (task && current === task && !task.done) task.started += Date.now() - paused;
@@ -1246,9 +1247,11 @@
     for (const [d, name] of Object.entries({ m:'Read', r:'Write', l:'Listen', other:'Other' })) {
       tabs.append(el('button', { class:'plain', text:name, 'data-skill':d, onclick: () => draw(d) }));
     }
-    function draw(d, index = groups[d].history.length - 1) {
+    function draw(d, index) {
       for (const tab of tabs.children) tab.setAttribute('aria-pressed', String(tab.dataset.skill === d));
-      const { weights, history, memories } = groups[d], row = history[index];
+      const { weights, history, memories } = groups[d];
+      index = Math.min(index ?? Infinity, history.length - 1);
+      const row = history[index];
       const marks = history.flatMap(x => x.marks);
       const n = [...memories.values()].reduce((s,m) => s+m.count,0);
       const table = el('table', null, el('thead', null, el('tr', null,
@@ -1273,12 +1276,16 @@
         : [e.w || TASKNAME[row.type] || 'Passage', label[row.marks[0]], row.corrected ? 'corrected' : ''].filter(Boolean).join(' · ')) : '';
       const latest = row ? el('div', { class:'model-row model-history' }, prev, el('span', { text: (index+1) + '/' + history.length + ' · ' + detail }), next)
         : el('div', { class:'model-history', text: f ? 'Current question' : 'No scored predictions yet.' });
+      const correction = e?.hsk && e.w && e.verdict !== 'right' ? okayButton([e], () => {
+        groups = predictors().groups;
+        draw(d, index);
+      }) : null;
       const timing = f ? ['Open ' + duration(f.sinceOpenMs), 'Session ' + duration(f.sessionMs),
         f.lagMs.length === 1 ? 'Same skill · ' + duration(f.lagMs[0]) : '',
         f.wordLagMs.length === 1 ? 'Any skill · ' + duration(f.wordLagMs[0]) : ''].filter(Boolean).join('   ·   ') : '';
       body.replaceChildren(el('p', { text: n.toLocaleString('en') + ' training marks · ' + marks.length + ' scored · ' +
         marks.filter(m => m === 'wrong').length + ' wrong · ' + marks.filter(m => m === 'idk').length + ' unknown' }),
-        latest, f ? el('div', { class:'model-time', text:timing }) : '', table,
+        latest, correction ? el('div', { class:'model-fix' }, correction) : '', f ? el('div', { class:'model-time', text:timing }) : '', table,
         el('p', { text:'Predicted is the chance of a correct answer before grading, averaged across words. Bits measure surprise at the actual result. Lower average bits per mark is better.' }),
         el('details', null, el('summary', { text:'How the models work' }),
           el('p', { text:'Pooled uses HSK, frequency, shared characters and prior practice. The two memory models give extra weight to either “I don’t know” or wrong attempts.' }),
@@ -1377,6 +1384,7 @@
     const part = hskSkill(), model = hskModel();
     for (const row of rows) {
       const w = row.dataset.word;
+      if (hsk.expanded.has(w)) row.querySelectorAll('.hsk-attempt .know').forEach(button => button.refresh());
       for (const cell of row.querySelectorAll('.hsk-score')) {
         const d = cell.dataset.skill, result = model.score(w, d);
         const value = pct(result.p) + '%';
@@ -1408,6 +1416,24 @@
     return el('a', { class: 'src', href: url, target: '_blank', rel: 'noopener', text: source });
   }
 
+  // The first vocabulary tests saved answers before predictions and HSK ranks existed.
+  function pastWordMisses(w) {
+    const undone = new Set(), rows = [];
+    for (let i = events.length - 1; i >= 0; i--) {
+      const e = events[i];
+      if (e.k === 'reset') break;
+      if (e.k === 'undo') undone.add(e.ref);
+      if (e.k !== 'ans' || e.w !== w || (!e.hsk && e.type !== 'vocabChoice') ||
+          e.verdict === 'right' || undone.has(e.id)) continue;
+      const when = new Date(e.t).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' });
+      const result = e.idk ? "Didn't know" : e.verdict === 'unchecked' ? 'Not checked' : 'Incorrect';
+      rows.push(el('div', { class: 'hsk-attempt' },
+        el('span', { text: [when, skillName[e.skill || TASK[e.type].part], result, e.ans].filter(Boolean).join(' · ') }),
+        okayButton([e])));
+    }
+    return rows;
+  }
+
   function hskExamples(word, meaning) {
     const examples = sentsOf(word.w).map(([id]) => S[id]).filter(Boolean);
     const cell = el('div', { class: 'hsk-examples' });
@@ -1420,7 +1446,12 @@
     const draw = () => {
       const open = hsk.expanded.has(word.w);
       meaning?.setAttribute('aria-expanded', String(open));
-      if (!examples.length) return;
+      const misses = meaning && open ? pastWordMisses(word.w) : [];
+      cell.classList.toggle('open', open);
+      if (!examples.length) {
+        cell.replaceChildren(...(misses.length ? [el('div', null, misses)] : []));
+        return;
+      }
       const lines = examples.slice(0, open ? examples.length : 1).map(s => {
         const zh = el('div', { class: 'zh', lang: 'zh-CN' },
           s.t.map(t => t.w === word.w ? el('b', { text: t.w }) : t.w));
@@ -1436,8 +1467,7 @@
           toggle();
           cell.lastChild.focus({ preventScroll: true });
         } });
-      cell.classList.toggle('open', open);
-      cell.replaceChildren(el('div', null, lines), more);
+      cell.replaceChildren(el('div', null, misses, lines), more);
     };
     draw();
     return cell;
@@ -1858,12 +1888,17 @@
     }
     const receipt = hsk.receipt = { id: ev.id, label: el('span', { class: 'hsk-receipt' }) };
     updateHskReceipt();
+    const offers = ev.type === 'hskListen' ? (right ? null : okayBar([ev])) : right ? rightOffers(w, rec(w), ev)
+      : missedOffers(w, rec(w), ev, ev.verdict === 'unchecked' ? 'unchecked' : 'missed');
     const mark = el('b', { class: 'hsk-outcome' });
     const refresh = () => {
       const correct = right || okayRefs.has(ev.id);
       mark.textContent = correct ? '✓' : '✗';
       mark.setAttribute('aria-label', correct ? 'Correct' : 'Incorrect');
-      if (!right) notice.hidden = correct;
+      if (!right) {
+        notice.hidden = correct;
+        offers?.querySelector('.know')?.refresh();
+      }
     };
     refresh();
     const review = el('details', { class: 'hsk-review' + (ev.hsk.review && !right ? ' hsk-correction' : '') },
@@ -1872,13 +1907,11 @@
       ev.verdict === 'unchecked' ? el('div', { text: 'Possible alternative. No penalty.' }) : null,
       word.s.length ? hskExamples(word) : null);
     const feedback = feedbackBits(() => ({ ref: ev.id, w, type: ev.type, ans: ev.ans }), w);
-    const offers = ev.type === 'hskListen' ? (right ? null : okayBar([ev])) : right ? rightOffers(w, rec(w), ev)
-      : missedOffers(w, rec(w), ev, ev.verdict === 'unchecked' ? 'unchecked' : 'missed');
     const care = careBar(w, null, feedback.flush, () => { care.hidden = true; });
     const footer = el('section', { class: 'hsk-last', 'aria-label': 'Previous answer', 'data-word': w },
       el('div', { class: 'hsk-summary' }, review, receipt.label),
       el('div', { class: 'hsk-actions' }, offers, care), feedback.parts);
-    return { w, notice, footer, refresh, flush: feedback.flush };
+    return { id: ev.id, w, notice, footer, refresh, flush: feedback.flush };
   }
 
   const LESSON_DAY = 86400000;
@@ -2143,17 +2176,29 @@
     tilesType: () => ({ r: T(true), s: T(true) }), meaningToWord: () => ({ r: T(true), s: T(true) }), gap: () => ({ m: T(true, 'choice') }), tiles: () => ({ u: T(true) }),
     vocabMean: () => ({ m: T(true) }), vocabChoice: () => ({ m: T(true, 'choice') }), vocabWord: () => ({ r: T(true), s: T(true), m: T(true, 'implied') }),
     hskListen: () => ({ l: T(true, 'self') }) };
-  // "I was right": for any answer the app marked wrong or could not check (your sentence was also good Chinese, your
-  // order also works). The answers it covers are counted as right from then on; tap again to undo.
-  function okayButton(evs) {
-    evs = (evs || []).filter(e => e && !e.idk && (e.k === 'read' || RIGHT_RES[e.type]));
+  // Keep the original answer and its prediction. Corrections and their undos refer to it by ID.
+  function okayButton(evs, onChange) {
+    evs = (evs || []).filter(e => e && (e.k === 'read' || RIGHT_RES[e.type]));
     if (!evs.length) return null;
-    let oks = events.filter(e => e.k === 'okay' && evs.some(a => a.id === e.ref) && !events.some(u => u.k === 'undo' && u.ref === e.id));
-    const b = el('button', { class: 'know', text: oks.length ? 'Counted as right (tap to undo)' : '✓ I was right' });
-    b.addEventListener('click', () => {
-      if (oks.length) { oks.forEach(o => log({ k: 'undo', ref: o.id })); oks = []; b.textContent = '✓ I was right'; }
-      else { oks = evs.map(a => log({ k: 'okay', ref: a.id, w: a.w, ...(a.k === 'ans' ? { res: RIGHT_RES[a.type]() } : {}) })); b.textContent = 'Counted as right (tap to undo)'; }
+    const label = evs.some(e => e.hsk || e.type === 'vocabChoice' || e.idk) ? 'I actually knew this' : '✓ I was right';
+    const b = el('button', { class: 'know' });
+    b.refresh = () => { b.textContent = evs.some(a => okayRefs.has(a.id)) ? 'Counted as right (tap to undo)' : label; };
+    b.refresh();
+    b.addEventListener('click', click => {
+      const oks = evs.map(a => okayRefs.get(a.id)).filter(Boolean);
+      const edits = oks.length ? oks.map(o => log({ k: 'undo', ref: o.id }))
+        : evs.map(a => log({ k: 'okay', ref: a.id, w: a.w, ...(a.k === 'ans' ? { res: RIGHT_RES[a.type]() } : {}) }));
+      if (evs[0].hsk && hsk?.last?.id === evs[0].id) {
+        hsk.receipt = { id: edits[0].id, label: hsk.receipt.label };
+        updateHskReceipt();
+      }
       rebuild();
+      b.refresh();
+      onChange?.();
+      if (click.detail && b.closest('.hsk-last')) {
+        b.blur();
+        main.querySelector('input[lang="zh-CN"]:enabled')?.focus({ preventScroll: true });
+      }
     });
     return b;
   }

@@ -356,6 +356,8 @@ button.hsk-en { text-align: left; }
 .hsk-hanzi { font: 18px/1.2 var(--zh); text-align: left; }
 .hsk-pinyin { font-size: 13px; opacity: .8; }
 .hsk-examples { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; align-items: start; font-size: 13px; }
+.hsk-attempt { display: flex; align-items: center; flex-wrap: wrap; column-gap: 8px; overflow-wrap: anywhere; font-size: 12px; }
+.hsk-attempt button { padding: 3px 6px; font: inherit; color: var(--ok); }
 .hsk-example .zh { font-size: 15px; }
 .hsk-example > div:nth-child(2) { opacity: .8; }
 .hsk-example + .hsk-example { margin-top: 6px; }
@@ -585,6 +587,8 @@ button.qlink:hover { color: var(--fg); }
 .model-row button:disabled { opacity: .4; }
 .model-history { justify-content: space-between; text-align: center; }
 .model-history button { font-size: 20px; line-height: 1; }
+.model-fix { text-align: center; margin: -4px 0 8px; }
+.model-fix button { padding: 4px 10px; font: inherit; color: var(--ok); }
 .model-time { text-align: center; font-size: .9em; color: var(--unk); margin-bottom: 6px; }
 @media (max-width: 860px) {
   .hsk-header .hsk-models { display: none; }
