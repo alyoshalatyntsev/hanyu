@@ -17,19 +17,52 @@
     declaration: channel(.08, .08)
   };
 
-  // Among unsuccessful ten-option answers let a = P(abstain | failed).
-  // For a completely unknown word, attempting with probability t gives
-  // a = (1-t)/(1-t/10). Only an attempted guess has a 1/10 chance.
-  function choiceChannel(unknown, wrong) {
-    const abstain = (unknown+1)/(unknown+wrong+2);
-    const guess = (1-abstain)/(10-abstain);
-    return { ...channel(guess,channels.m.slip), abstain };
+  // The ten-choice response can be correct, a wrong attempt or an
+  // explicit abstention. At mastery 0, an attempted guess succeeds 1/10
+  // of the time. At mastery 1, errors are slips. Learn the two conditional
+  // abstention rates separately, starting from identical Beta(1,1) priors.
+  function choiceChannel(unfamiliar, familiar) {
+    const guess = (1-unfamiliar)/(10-unfamiliar);
+    const k = channel(guess,channels.m.slip);
+    const u = (1-guess)*unfamiliar, v = k.slip*familiar;
+    const idk = grid.map(x => u*(1-x)+v*x);
+    return { ...k, unfamiliar, familiar, idk:idk.map(Math.log),
+      wrong:idk.map((a,j)=>Math.log(1-k.p[j]-a)) };
+  }
+
+  function choiceHistory(bank) {
+    const levels = new Map(), unknown = [1,2], known = [1,2];
+    let kernel = choiceChannel(.5,.5);
+    function record(w, mark) {
+      if (mark==='unchecked' || !bank.entries.has(w)) return;
+      const level = bank.entries.get(w).level;
+      const rate = levels.get(level) || [1,2];
+      if (mark!=='right') {
+        // For calibration only, estimate familiarity from earlier choices
+        // in this level. This works even for old grades without forecasts.
+        const {guess,slip,unfamiliar,familiar} = kernel;
+        const p = clamp((rate[0]/rate[1]-guess)/(1-slip-guess),0,1);
+        const idk = mark==='idk';
+        const a = (1-p)*(1-guess)*(idk ? unfamiliar : 1-unfamiliar);
+        const b = p*slip*(idk ? familiar : 1-familiar);
+        // Online mixture update with fractional counts for each cause.
+        const r = a/(a+b);
+        unknown[1]+=r; known[1]+=1-r;
+        if (idk) { unknown[0]+=r; known[0]+=1-r; }
+        kernel = choiceChannel(unknown[0]/unknown[1],known[0]/known[1]);
+      }
+      rate[0]+=Number(mark==='right'); rate[1]++;
+      levels.set(level,rate);
+    }
+    return { record, get kernel() { return kernel; } };
   }
 
   // A common scale for all words. The fitted coefficients, including the
   // level effects, are specific to this learner and skill.
   function initialLogOdds(x, level, skill) {
-    return 1.65 * (level - x.level) - (skill === 'r' ? .85 : skill === 'l' ? .45 : 0);
+    // One order of magnitude per grade in the latent odds. The fitted
+    // slope and level intercepts let the data change this starting point.
+    return Math.LN10 * (level - x.level) - (skill === 'r' ? .85 : skill === 'l' ? .45 : 0);
   }
   function catalog(list, sentences, level, data = {}) {
     const entries = new Map(), items = [];
@@ -54,7 +87,7 @@
         ((attrs.new || x.level)-x.level)/3, ((attrs.newest || x.level)-x.level)/3,
         componentLevel/4, (x.chars.length-2)/3, Math.log1p(w.items?.length||0)/4,
         ...['n','v','a','d','r','u','p','m','c'].map(tag => pos.includes(tag) ? .4 : 0),
-        0  // prior practice, supplied at fit time
+        ...Array(7).fill(0)  // study history, supplied at fit time
       ]);
     }
     // Centre lexical predictors within each level using the dictionary
@@ -82,7 +115,12 @@
       const shown = x.ctx ? x.ctx.flat().concat(x.o[x.a]) : (x.t || []).flat();
       passages.set(x.id, [...new Set(shown.filter(w => entries.has(w)))]);
     }
-    for (const entry of data.lessonVocab || []) lessons.set(entry.w, Date.parse(entry.date));
+    for (const entry of data.lessonVocab || []) {
+      const t = Date.parse(entry.date);
+      lessons.set(entry.w,t);
+      const x = entries.get(entry.w);
+      if (x) x.lesson = { at:t, correct:Date.parse(entry.usage?.lastCorrect), error:Date.parse(entry.usage?.lastError) };
+    }
     return { entries, items, level, sentences, passages, lessons };
   }
 
@@ -171,18 +209,28 @@
   // Expectation propagation. One site represents all evidence about one word.
   // Remove its old contribution before projecting it again, so a second
   // pass or a repeated answer never counts as a second independent word.
-  function profile(bank, data, practised, d, kernel) {
+  function profile(bank, data, history, d, kernel, now) {
     const size = bank.entries.values().next().value?.features.length || 0;
     const beta = vec(size), sigma = matrix(size), u = vec(size);
     for (let j=0; j<size; j++) sigma[j][j] = 1;
-    const features = (x,ev) => {
-      if (!(ev?.practised ?? practised.has(x.w))) return x.features;
+    // These are covariates, never additional grades. Snapshot practice
+    // before the first direct test in a skill so later lookups cannot
+    // explain earlier failures. Undated homework is not used.
+    function features(x,ev) {
+      const a = ev?.before ?? history.get(x.w);
+      const t = a?.at ?? now;
+      const lesson = x.lesson?.at<=t ? x.lesson : null;
+      if (!a && !lesson) return x.features;
       const f = x.features.slice();
-      // Practised items are a selected sample. Let their mean differ
-      // from the unpractised population on the same scale as item effects.
-      f[size-1] = Math.sqrt(ITEM_VARIANCE);
+      const exposure = Math.sqrt(ITEM_VARIANCE);
+      f.set([
+        lesson ? exposure : 0,
+        Number(lesson?.correct<=t), Number(lesson?.error<=t),
+        Number(!!a?.want), Number(!!a?.seen), Number(!!a?.look),
+        a?.practised ? exposure : 0
+      ], size-7);
       return f;
-    };
+    }
     const sites = [];
     for (const [w,ev] of data) {
       // A lookup or a self-declaration informs only the word concerned.
@@ -232,6 +280,9 @@
       const q = integrate(priorM,ITEM_VARIANCE+v*ratio,likelihood(ev?.ll),true);
       const result = summarize(q.mass,d,ev?.n||0,dot(q.priorMass,grid),kernel);
       result.priorMass = q.priorMass;
+      const before = ev?.before ?? history.get(x.w);
+      result.inLesson = x.lesson?.at <= (before?.at ?? now);
+      result.inHomework = result.inLesson && (x.lesson.correct <= (before?.at ?? now) || x.lesson.error <= (before?.at ?? now));
       // Linear projection of each mastery onto the shared coefficients.
       // Cov(theta_i, theta_j) ≈ b_i' b_j for different words. Keep the
       // full marginal variance on the diagonal, including word-specific risk.
@@ -282,15 +333,20 @@
     function noise(x,kernel) {
       const slope = 1-kernel.guess-kernel.slip;
       const p = kernel.guess + slope*x.item.p;
-      return p*(1-p)/(slope*slope);
+      if (!kernel.idk) return p*(1-p)/(slope*slope);
+      // For each category k, P(k | theta) = a_k + b_k theta.
+      // Total variance reduction multiplies C² by sum_k b_k²/P(k).
+      const u = (1-kernel.guess)*kernel.unfamiliar;
+      const delta = kernel.slip*kernel.familiar-u, q = u+delta*x.item.p;
+      return 1/(slope*slope/p + delta*delta/q + (slope+delta)**2/(1-p-q));
     }
     function word(w) {
       const x = rows.get(w);
-      // Exact expected reduction for a binary observation at the supplied
+      // Exact expected reduction for a single observation at the supplied
       // moments, by the law of total variance.
       return square(x,x)/noise(x,kernel);
     }
-    function sentence(ws) {
+    function sentenceParts(ws) {
       // Joint linear update. Similar marks in one sentence share information,
       // so the value of the set need not equal the sum of separate values.
       const xs = [...new Set(ws)].map(w => rows.get(w)), n = xs.length;
@@ -315,13 +371,28 @@
         }
         value += z[i];
       }
-      return Math.max(0,value);
+      // Split out the reduction on the graded words for the explanation.
+      // Their joint contribution is ||L^-1 C_SS||²_F.
+      let direct = 0;
+      for (let i=0;i<n;i++) {
+        for (let j=0;j<n;j++) {
+          let a = i===j ? xs[i].item.variance : v[Math.max(i,j)][Math.min(i,j)];
+          for (let k=0;k<j;k++) a -= l[j][k]*z[k];
+          z[j] = a/l[j][j];
+          direct += z[j]*z[j];
+        }
+      }
+      return parts(value,direct);
     }
     const direct = w => {
       const x = rows.get(w);
       return x.item.variance**2/noise(x,kernel);
     };
-    return { word, sentence, direct };
+    function parts(total,direct) {
+      return { reduction:Math.max(total,direct), direct, transfer:Math.max(0,total-direct) };
+    }
+    const wordParts = w => parts(word(w),direct(w));
+    return { word, direct, wordParts, sentence:ws=>sentenceParts(ws).reduction, sentenceParts };
   }
 
   function fit(bank, events, now = Date.now()) {
@@ -330,20 +401,25 @@
     const resting = { m: new Set(), r: new Set(), l: new Set() };
     const log = events.slice(events.findLastIndex(e => e.k === 'reset') + 1);
     const undone = new Set(log.filter(e => e.k === 'undo').map(e => e.ref));
-    const overrides = new Map(), hard = new Set(), practised = new Set();
-    let unknown = 0, wrong = 0;
-    const kernels = {...channels, m:choiceChannel(unknown, wrong)};
+    const overrides = new Map(), hard = new Set(), history = new Map();
+    const choices = choiceHistory(bank);
+    const kernels = {...channels, m:choices.kernel};
+    function background(w) {
+      if (!history.has(w)) history.set(w,{});
+      return history.get(w);
+    }
     for (const e of log) {
       if (undone.has(e.id)) continue;
       if (e.k === 'okay') overrides.set(e.ref, e.res);
       if (e.k === 'hard') hard.add(e.ref);
     }
-    function observe(w, d, outcome, kernel, weight, direct = false) {
+    function observe(w, d, outcome, kernel, weight, test) {
       if (!data[d] || !bank.entries.has(w) || typeof outcome !== 'boolean' || !(weight>0)) return;
       const map = data[d];
       if (!map.has(w)) map.set(w, { ll:vec(N+1), n:0 });
-      const entry = map.get(w), logs = outcome ? kernel.yes : kernel.no;
-      if (direct) entry.practised ??= practised.has(w);
+      const entry = map.get(w);
+      const logs = outcome ? kernel.yes : kernel.idk ? (test.idk ? kernel.idk : kernel.wrong) : kernel.no;
+      if (test) entry.before ??= { ...history.get(w), at:Date.parse(test.t) };
       const share = kernel !== channels.declaration;
       if (share) entry.grades ??= vec(N+1);
       for (let j = 0; j <= N; j++) {
@@ -356,10 +432,22 @@
     for (const e of log) {
       if (undone.has(e.id)) continue;
       if (e.k === 'mark') {
+        if (e.v==='want') background(e.w).want = true;
+        if (e.v==='nowant' || e.v==='unwant') background(e.w).want = false;
         if (e.v === 'easy' || e.v === 'unknown') marks.set(e.w, e);
         if (e.v === 'clear') marks.delete(e.w);
       }
-      if (e.k === 'look' && e.noted) observe(e.w, 'm', false, channels.declaration, .35 * ageWeight(e));
+      if (e.k === 'look' && e.noted) {
+        background(e.w).look = true;
+        observe(e.w, 'm', false, channels.declaration, .35 * ageWeight(e));
+      }
+      // A word in the surrounding text is an exposure, even if the
+      // question was about something else. Count it once per event.
+      if ((e.k==='read'||e.k==='ans') && e.type!=='hskSentence' && (e.rid!=null || e.sid!=null)) {
+        const shown = new Set(bank.passages.get(e.rid));
+        for (const token of bank.sentences[e.sid]?.t || []) if (token.k==='w') shown.add(token.w);
+        for (const w of shown) if (w!==e.w && bank.entries.has(w)) background(w).seen = true;
+      }
       if (e.k !== 'ans') continue;
       if (e.sid != null) used.set(String(e.sid), Date.parse(e.t));
       const weight = ageWeight(e) * (e.hint ? .35 : 1) * (e.hard || hard.has(e.id) ? .65 : 1);
@@ -367,7 +455,7 @@
       if (e.type === 'hskSentence') {
         const missed = new Set(e.missed);
         for (const w of new Set(e.ws)) {
-          observe(w, e.skill, !missed.has(w), channels.context, weight);
+          observe(w, e.skill, !missed.has(w), channels.context, weight, e);
           recent[e.skill].push(w);
           if (recentTest) resting[e.skill].add(w);
         }
@@ -375,7 +463,7 @@
       }
       const result = overrides.get(e.id) || e.res || {};
       const direct = ['vocabChoice', 'vocabWord', 'hskListen'].includes(e.type);
-      if (!direct && e.w && Object.values(result).some(o => typeof o.ok === 'boolean')) practised.add(e.w);
+      if (!direct && e.w && Object.values(result).some(o => typeof o.ok === 'boolean')) background(e.w).practised = true;
       for (const d of ['m', 'r', 'l']) {
         const o = result[d];
         // Implied meaning, reading aloud and copying do not constitute a separate test.
@@ -383,10 +471,10 @@
         const kernel = d === 'l' ? channels.l : o.how === 'choice'
           ? (e.type === 'vocabChoice' ? kernels.m : channels.four)
           : d === 'r' ? channels.r : channels.typed;
-        observe(e.w, d, o.ok, kernel, weight, direct);
-        if (d==='m' && e.type==='vocabChoice' && o.ok===false) {
-          if (e.idk) unknown++; else wrong++;
-          kernels.m = choiceChannel(unknown, wrong);
+        observe(e.w, d, o.ok, kernel, weight, direct ? e : null);
+        if (d==='m' && e.type==='vocabChoice' && typeof o.ok==='boolean') {
+          choices.record(e.w,o.ok ? 'right' : e.idk ? 'idk' : 'wrong');
+          kernels.m = choices.kernel;
         }
         recent[d].push(e.w);
         if (direct && recentTest) resting[d].add(e.w);
@@ -400,7 +488,7 @@
     function score(w,d) {
       const cache = scores[d];
       if (!cache.has(w)) {
-        profiles[d] ??= profile(bank,data[d],practised,d,kernels[d]);
+        profiles[d] ??= profile(bank,data[d],history,d,kernels[d],now);
         const estimate = profiles[d](bank.entries.get(w));
         cache.set(w,estimate);
       }
@@ -421,13 +509,13 @@
         // the answer. When the pool is small, relax the time limit first.
         const tier = rest.has(w) ? 0 : !review && resting[d].has(w) ? 1 : 2;
         if (tier < bestTier) continue;
-        const value = review ? review.word(w).priority : plan.word(w);
+        const parts = plan?.wordParts(w);
+        const value = review ? review.word(w).priority : parts.reduction;
         if (review && !value) continue;
         if (tier > bestTier || value > high + 1e-12) {
-          best = { w, i, gain:score(w,d).gain, reduction:review ? null : value }; high = value; bestTier = tier;
+          best = { w, i, gain:score(w,d).gain, reduction:null, ...parts }; high = value; bestTier = tier;
         }
       }
-      if (best && plan) best.direct = plan.direct(best.w);
       return best;
     }
     function bestSentence(d, allowed, retired, skipped = [], required, review) {
@@ -441,15 +529,16 @@
         // Keep the marginal information sum for compatibility with earlier logs.
         let gain = 0;
         for (const w of ws) if (review || !resting[d].has(w)) gain += score(w, d).contextGain;
-        const value = review ? review.sentence(ws).priority : plan.sentence(ws.filter(w=>!resting[d].has(w)));
+        const parts = plan?.sentenceParts(ws.filter(w=>!resting[d].has(w)));
+        const value = review ? review.sentence(ws).priority : parts.reduction;
         if (review && !value) continue;
-        if (value > high + 1e-12) { best = { ...item, gain, reduction:review ? null : value }; high = value; }
+        if (value > high + 1e-12) { best = { ...item, gain, reduction:null, ...parts }; high = value; }
       }
       return best;
     }
     return { score, bestWord, bestSentence, experiment, kernels };
   }
-  const api = { catalog, fit, posterior, summarize, entropy, channels, choiceChannel, grid, initialLogOdds, condition };
+  const api = { catalog, fit, posterior, summarize, entropy, channels, choiceHistory, grid, initialLogOdds, condition };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.HanyuModel = api;
 })(globalThis);

@@ -7,7 +7,7 @@
   // The three memory estimates are identical for an untested word. Give the
   // shared prior, lexical regression and session regression one third each.
   const startingWeights = [1/9, 1/9, 1/9, 1/3, 1/3];
-  const WIDTH = 96, DAY = 86400000, BREAK = 30 * 60000, VERSION = 3;
+  const WIDTH = 96, DAY = 86400000, BREAK = 30 * 60000, VERSION = 4;
   const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
   const sigmoid = z => 1 / (1 + Math.exp(-z));
   const round = x => Math.round(x * 1e6) / 1e6;
@@ -124,11 +124,15 @@
     return [e.verdict === 'right' || e.verdict === 'wrong' ? e.verdict : 'unchecked'];
   }
   // Score the joint mark pattern, using the original, frozen probabilities even on correction.
-  // The unknown/wrong split is a separate Beta(1,1) Bernoulli model conditional on failure.
+  // v4 ten-choice forecasts give each model its own probability of abstaining.
+  // Older forecasts and other exercises share a split conditional on failure.
   function surprise(f, marks) {
     if (!f || marks.includes('unchecked')) return null;
-    const losses = f.p.map(ps => -sum(ps.map((p,j) => {
-      const probability = marks[j] === 'right' ? p : (1-p)*(marks[j] === 'idk' ? f.abstain : 1-f.abstain);
+    const losses = f.p.map((ps,i) => -sum(ps.map((p,j) => {
+      const idk = marks[j]==='idk';
+      const miss = f.pUnknown ? (idk ? f.pUnknown[i] : 1-p-f.pUnknown[i])
+        : (1-p)*(idk ? f.abstain : 1-f.abstain);
+      const probability = marks[j]==='right' ? p : miss;
       return Math.log2(Math.max(1e-12, probability));
     })));
     const likelihoods = losses.map((loss,i) => f.weights[i] * 2 ** -loss);
@@ -175,7 +179,7 @@
   // device-specific, but evidence about a word follows the learner across devices.
   function train(bank, events, now = Date.now(), device = '', opened = now) {
     const groups = { m: component(), r: component(), l: component(), other: component() };
-    let unknownChoices = 0, wrongChoices = 0, choice = base.choiceChannel(0,0);
+    const choices = base.choiceHistory(bank);
     const seen = new Map(), auxiliary = new Map(), tested = new Map(), tags = new Map(), sessions = new Map();
     const log = events.slice(events.findLastIndex(e=>e.k==='reset')+1);
     const undone = new Set(log.filter(e=>e.k==='undo').map(e=>e.ref));
@@ -246,11 +250,8 @@
         const d = f?.skill || taskSkill(e), group = groups[d], type = kind(e);
         const ws = targets(e);
         const marks = outcomes(e, fixed.has(e.id));
-        const kernel = kernelFor(e,d,choice);
-        if (e.type==='vocabChoice' && (marks[0]==='idk' || marks[0]==='wrong')) {
-          if (marks[0]==='idk') unknownChoices++; else wrongChoices++;
-          choice = base.choiceChannel(unknownChoices,wrongChoices);
-        }
+        const kernel = kernelFor(e,d,choices.kernel);
+        if (e.type==='vocabChoice') choices.record(e.w,marks[0]);
         const time = f?.at || Math.max(state.start,t-Math.min(e.ms||0,5*60000));
         const elapsedMs = f?.sessionMs ?? Math.max(0,time-state.start);
         if (f?.version>=1 && f.version<=VERSION) {
@@ -336,22 +337,25 @@
         return means.reduce((p,m,i) => p+m*groups[d].weights[i],0);
       }
       function predict(e) {
-        const skill = taskSkill(e), g = groups[skill], type = kind(e), kernel = kernelFor(e,skill,choice);
+        const skill = taskSkill(e), g = groups[skill], type = kind(e), kernel = kernelFor(e,skill,choices.kernel);
         const ws = targets(e);
-        const p = names.map(()=>[]), lagMs = [], wordLagMs = [];
+        const p = names.map(()=>[]), lagMs = [], wordLagMs = [], pUnknown = [];
         for (const w of ws) {
           const counts = g.tasks.get(type) || [1,2];
           const pool = skill!=='other' && bank.entries.has(w)
             ? fit.score(w,skill) : posterior(counts[0]/counts[1],null,'m');
           const means = forecasts(w,skill,pool,type);
           for (let i=0;i<p.length;i++) p[i].push(round(kernel.guess+(1-kernel.guess-kernel.slip)*means[i]));
+          if (kernel.idk) {
+            for (const m of means) pUnknown.push(round((1-m)*(1-kernel.guess)*kernel.unfamiliar + m*kernel.slip*kernel.familiar));
+          }
           lagMs.push(elapsed(t,g.memories.get(w)?.last));
           wordLagMs.push(elapsed(t,tested.get(w)));
         }
         const weights = g.weights.slice(0,-1).map(round);
         weights.push(round(1-sum(weights)));
         return { version:VERSION, skill, at:t, opened, sessionMs, sinceOpenMs:Math.max(0,t-opened),
-          lagMs, wordLagMs, weights, p, abstain:round(kernel.abstain ?? g.unknown/(g.unknown+g.wrong)) };
+          lagMs, wordLagMs, weights, p, ...(kernel.idk ? { pUnknown } : { abstain:round(g.unknown/(g.unknown+g.wrong)) }) };
       }
       return { ...fit, groups, predict, performance, sessionMs, at:t };
     }

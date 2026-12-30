@@ -2,7 +2,7 @@
   'use strict';
   const D = window.DATA, F = window.FSRS, forecasts = window.HanyuForecast;
   const openedAt = Date.now();
-  const RELEASE = 56;         // shown in the menu; goes up with the cache name in sw.js
+  const RELEASE = 57;         // shown in the menu; goes up with the cache name in sw.js
   const SENT_REST = 20 * 3600000;      // a sentence is not shown again within this time
   const TARGET_R = 0.85;      // aim to remember about 85% at the moment of review
   const DUE_THRESHOLD = 15;   // nothing new while this many parts are below target
@@ -1262,6 +1262,10 @@
       const f = row?.f || (current?.forecast?.skill === d && !current.done ? current.forecast : null);
       const probs = f ? f.p.map(mean) : [];
       if (f) probs.push(probs.reduce((s,p,i) => s+f.weights[i]*p,0));
+      const unknown = f?.pUnknown?.reduce((s,p,i) => s+f.weights[i]*p,0);
+      const split = unknown == null ? '' : el('div', { class:'model-time model-split',
+        text:'Combined forecast · ' + pct(probs.at(-1)) + '% correct · ' +
+          pct(1-probs.at(-1)-unknown) + '% wrong · ' + pct(unknown) + '% unknown' });
       for (const [i,name] of namesFor(f).entries()) {
         const average = marks.length ? versionRows.reduce((s,h) => s+h.bits[i],0)/marks.length : null;
         const values = [name, f ? pct(probs[i]) + '%' : '–', row ? row.bits[i].toFixed(2) : '–',
@@ -1288,11 +1292,12 @@
       const revision = row && history.some(h => h.f.version < forecasts.version) ? 'Model v' + row.f.version + ' · ' : '';
       body.replaceChildren(el('p', { text: n.toLocaleString('en') + ' training marks · ' + revision + marks.length + ' scored · ' +
         marks.filter(m => m === 'wrong').length + ' wrong · ' + marks.filter(m => m === 'idk').length + ' unknown' }),
-        latest, correction ? el('div', { class:'model-fix' }, correction) : '', f ? el('div', { class:'model-time', text:timing }) : '', table,
+        latest, correction ? el('div', { class:'model-fix' }, correction) : '', f ? el('div', { class:'model-time', text:timing }) : '', split, table,
         el('p', { text:'Predicted is the chance of a correct answer before grading, averaged across words. Bits measure surprise at the actual result. Lower average bits per mark is better.' +
           (revision ? ' Averages cover the model version shown. Weights are current.' : '') }),
         el('details', null, el('summary', { text:'How the models work' }),
-          el('p', { text:'Profile estimates knowledge for the list. It learns how HSK levels, frequency, word features and earlier practice relate to your results. Test chooses the question expected to reduce uncertainty most across this skill.' }),
+          el('p', { text:'Profile learns from word features, earlier practice, lessons and homework. Adaptive Test ranks questions by the expected reduction in uncertainty across all words in this skill.' }),
+          el('p', { text:'On ten-choice questions, Profile learns how often you choose “I don’t know” or attempt a wrong answer at different levels of familiarity.' }),
           el('p', { text:'The two memory models give extra weight to either “I don’t know” or wrong attempts. Combined uses all five forecasts to predict your next result.' }),
           el('p', { text:'Lexical uses word lists, grammar and topic cues. Session adds timing, recent results, hints and previous encounters. Weights update separately for each skill.' }),
           el('p', { text:'Earlier practice helps train the models. Only predictions recorded before an answer count toward the averages. A session restarts after 30 minutes away.' })));
@@ -1359,7 +1364,8 @@
     const info = test && hsk.review ? reviewInfo(current) : test && current.reduction > 0 ? el('button', {
       class: 'hsk-gain', text: sentence ? 'Why this sentence?' : 'Why this word?',
       onclick: () => toast(sentence
-        ? 'Test scores the words together. It discounts overlapping evidence and ignores words tested in this skill in the last 20 hours.'
+        ? 'Test scores the words together. About ' + pct(current.transfer/current.reduction) +
+          '% of the expected reduction in uncertainty is for words outside the graded set.'
         : 'Of the expected reduction in uncertainty, ' + pct(current.direct/current.reduction) + '% is for this word and ' +
           (100-pct(current.direct/current.reduction)) + '% is for other words in this skill.') }) : null;
     return el('div', { class: 'hsk-header' },
@@ -1398,6 +1404,7 @@
         cell.textContent = (result.n ? '' : '≈') + value;
         cell.title = skillName[d] + ' ' + value + ' · 90% interval ' + pct(result.low) + '–' + pct(result.high) +
           '% · ' + (result.n ? result.n + (result.n === 1 ? ' observation' : ' observations') : 'estimate only') +
+          (result.inHomework ? ' · lesson and homework' : result.inLesson ? ' · lesson' : '') +
           (hskAllowed(w) ? '' : ' · excluded from tests');
         cell.setAttribute('aria-label', w + ' · ' + cell.title);
         cell.classList.toggle('active', d === part);
@@ -1623,6 +1630,7 @@
     const info = { mode: hsk.kind, bits: +task.gain.toFixed(5) };
     if (Number.isFinite(task.reduction)) info.expectedReduction = +task.reduction.toFixed(8);
     if (Number.isFinite(task.direct)) info.directReduction = +task.direct.toFixed(8);
+    if (Number.isFinite(task.transfer)) info.otherReduction = +task.transfer.toFixed(8);
     if (task.review) {
       info.mode = 'review';
       info.review = { reason: task.review.reason, priority: +task.review.priority.toFixed(6) };
@@ -1648,7 +1656,8 @@
         return toast(pinned ? 'No available 10–20 character sentence for this word.' : 'No fresh sentences available. Try words instead.');
       }
       const task = current = { hsk: true, type: 'hskSentence', part, sent: item.s, itemLength: item.length,
-        ws: item.ws, gain: item.gain, reduction: item.reduction, review: review?.sentence(item.ws), forecast: model.predict({ type: 'hskSentence', skill: part, ws: item.ws }), started: Date.now(), done: false };
+        ws: item.ws, gain: item.gain, reduction:item.reduction, direct:item.direct, transfer:item.transfer,
+        review: review?.sentence(item.ws), forecast: model.predict({ type: 'hskSentence', skill: part, ws: item.ws }), started: Date.now(), done: false };
       return hskTranslation(task, notice);
     }
     const selection = !pinned && hsk.kind !== 'order' ? model.bestWord(part, hskAllowed, hsk.recent, review) : null;
@@ -1670,7 +1679,7 @@
     const type = hsk.listening ? 'hskListen' : reverse ? 'vocabWord' : 'vocabChoice';
     const task = current = { hsk: true, index, word: word.w, type, part, pinned, review: review?.word(word.w),
       forecast: model.predict({ type, skill: part, w: word.w }), before: hskPct(word.w, part),
-      gain: model.score(word.w, part).gain, reduction:selection?.reduction, direct:selection?.direct,
+      gain: model.score(word.w, part).gain, reduction:selection?.reduction, direct:selection?.direct, transfer:selection?.transfer,
       started: Date.now(), done: false, hintLetters: 0 };
     if (hsk.listening) return hskTranslation(task, notice);
     const opts = reverse ? null : hskOptions(word);
