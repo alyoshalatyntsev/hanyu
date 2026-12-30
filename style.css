@@ -89,6 +89,11 @@ button.wide { display: block; width: 100%; margin-top: 8px; padding: 10px; text-
 .under button.idk:hover { background: var(--badbg); color: var(--bad); }
 button.idk .x { font-size: 30px; font-weight: 600; line-height: 1; }
 button.idk .lbl { font-size: 14px; }
+button.idk kbd { display: none; }
+@media (min-width: 550px) and (pointer: fine) {
+  button.idk kbd { display: inline-block; font: 600 14px/16px monospace; padding: 0 5px; border: 1px solid currentColor; border-radius: 4px; }
+  .hsk-grade .idk kbd { margin-left: 6px; }
+}
 button.idk:hover { background: var(--badbg); }
 
 .chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 4px; }

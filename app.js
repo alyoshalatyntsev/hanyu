@@ -2,7 +2,7 @@
   'use strict';
   const D = window.DATA, F = window.FSRS, forecasts = window.HanyuForecast;
   const openedAt = Date.now();
-  const RELEASE = 52;         // shown in the menu; goes up with the cache name in sw.js
+  const RELEASE = 53;         // shown in the menu; goes up with the cache name in sw.js
   const SENT_REST = 20 * 3600000;      // a sentence is not shown again within this time
   const TARGET_R = 0.85;      // aim to remember about 85% at the moment of review
   const DUE_THRESHOLD = 15;   // nothing new while this many parts are below target
@@ -845,6 +845,17 @@
     if (hsk && e.key === 'Escape' && e.target.type === 'search' && e.target.value) return;
     if (e.key === 'Escape' && vocabBack) { e.preventDefault(); return backFromVocab(); }
     if (!$('menu').hidden) return;
+    if (e.key === '-' || e.code === 'NumpadSubtract') {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || !$('wordmenu').hidden) return;
+      // The answer box has autofocus. Leave drafts, search and feedback editable.
+      if (e.target.closest?.('select, textarea, [contenteditable], .note, .hsk-last') ||
+          (e.target.tagName === 'INPUT' && (e.target.type !== 'text' || e.target.value || !main.contains(e.target)))) return;
+      const button = main.querySelector('button[aria-keyshortcuts="-"]:enabled');
+      if (!button) return;
+      e.preventDefault();
+      if (!e.repeat) button.click();
+      return;
+    }
     if (hsk && (e.repeat || e.altKey || e.ctrlKey || e.metaKey || !$('wordmenu').hidden)) return;
     if (hsk && (e.target.tagName === 'SELECT' || (e.key === 'Enter' && (e.target.tagName === 'BUTTON' || e.target.closest('.hsk-last'))))) return;
     if (e.key === 'Enter' && onEnter) { e.preventDefault(); onEnter(); }
@@ -977,10 +988,12 @@
     } });
     return b;
   }
+  const idkShortcut = { 'aria-keyshortcuts': '-', title: "I don't know (-)" };
+  const idkKey = () => el('kbd', { 'aria-hidden': 'true', text: '-' });
   // under every question: slower · I don't know · faster
   const idkButton = () => [el('div', { class: 'under' },
     el('button', { class: 'pace slower', title: 'More repetition and fewer new words for a while', text: '‹ slower', onclick: () => nudge(-1) }),
-    el('button', { class: 'idk', title: "I don't know", onclick: () => idkNow() }, el('span', { class: 'x', text: '✗' }), el('span', { class: 'lbl', text: "I don't know" })),
+    el('button', { class: 'idk', ...idkShortcut, onclick: () => idkNow() }, el('span', { class: 'x', text: '✗' }), el('span', { class: 'lbl', text: "I don't know" }), idkKey()),
     el('button', { class: 'pace faster', title: 'More new words and fewer easy steps for a while', text: 'faster ›', onclick: () => nudge(1) })),
     el('div', { class: 'under2' },
       el('button', { class: 'qlink', title: 'Simple questions for the next half hour', text: '‹ simpler', onclick: () => nudgeEase(1) }),
@@ -1637,7 +1650,7 @@
     idkNow = () => submit('', 'idk');
     const controls = el('div', { class: 'under hsk-controls' },
       el('button', { text: 'Skip', title: 'Next word without grading', onclick: nextHskWord }),
-      el('button', { class: 'idk', text: "✗ I don't know", onclick: idkNow }),
+      el('button', { class: 'idk', ...idkShortcut, text: "✗ I don't know", onclick: idkNow }, idkKey()),
       el('button', { class: 'know', text: 'Trivially easy', onclick: () => mark(word.w, 'easy') }));
     const header = hskHeader(true);
     // Starting the same word again from the list must not show its solution.
@@ -1743,14 +1756,14 @@
       nextHskWord();
     };
     const reveal = el('button', { class: 'primary', text: 'Show answer', onclick: compare });
-    const idk = s ? null : el('button', { class: 'plain idk', text: "I don't know", onclick: () => {
+    const idk = s ? null : el('button', { class: 'plain idk', ...idkShortcut, text: "I don't know", onclick: () => {
       if (!task.plays || task.done || current !== task) return;
       if (!shown) elapsed = Date.now() - task.started;
       shown = true;
       missed.add(task.word);
       unknown.add(task.word);
       finish();
-    } });
+    } }, idkKey());
     reveal.disabled = audio;
     if (idk) idk.disabled = true;
     function compare() {
