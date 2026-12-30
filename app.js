@@ -1,7 +1,8 @@
 (function () {
   'use strict';
-  const D = window.DATA, F = window.FSRS;
-  const RELEASE = 50;         // shown in the menu; goes up with the cache name in sw.js
+  const D = window.DATA, F = window.FSRS, forecasts = window.HanyuForecast;
+  const openedAt = Date.now();
+  const RELEASE = 51;         // shown in the menu; goes up with the cache name in sw.js
   const SENT_REST = 20 * 3600000;      // a sentence is not shown again within this time
   const TARGET_R = 0.85;      // aim to remember about 85% at the moment of review
   const DUE_THRESHOLD = 15;   // nothing new while this many parts are below target
@@ -11,7 +12,7 @@
   const fsrs = F.fsrs(F.generatorParameters({ request_retention: TARGET_R, enable_fuzz: false, enable_short_term: false }));
   const TASKNAME = { gap: 'gap with choices', read: 'pinyin and meaning', retype: 'read, hide, retype', tiles: 'tiles', tilesType: 'typed tiles', typedGap: 'typed gap',
     meaningToWord: 'type the word', typeBack: 'type back', vocabMean: 'vocab test: write the English', vocabWord: 'vocab test: write the word',
-    vocabChoice: 'vocab test: choose the English' };
+    vocabChoice: 'vocab test: choose the English', hskListen: 'Mandarin listening', hskSentence: 'sentence translation' };
   const PARTS = { m: 'meaning', s: 'syllables', t: 'tones', r: 'recall', u: 'use' };
 
   const words = D.words, S = D.sentences, byWord = {};
@@ -115,7 +116,7 @@
     vocabChoice: { part: 'm', g: 0.10, d: -1.0 },
     tilesType: { part: 'r', g: 0, d: 0.0 }, typedGap: { part: 'r', g: 0, d: 0.4 }, meaningToWord: { part: 'r', g: 0, d: 0.6 }, typeBack: { part: 'r', g: 0, d: 1.0 },
   };
-  const blank = () => ({ w: {}, sent: {}, retired: {}, sorted: {}, imported: {}, nAns: 0, ms: {}, read: {},
+  const blank = () => ({ w: {}, sent: {}, translated: {}, retired: {}, sorted: {}, imported: {}, nAns: 0, ms: {}, read: {},
     d: Object.fromEntries(Object.keys(TASK).map(t => [t, TASK[t].d])) });
   // The scheduler counts days by the UTC calendar. Times are shifted so that its day turns over at 4 am local time
   // (tz = minutes behind UTC where the event happened; older events have none and are taken as China time).
@@ -133,7 +134,13 @@
       return;
     }
     if (ev.k === 'flag' && ev.rid) { if (ev.flag === 'bad item' || ev.flag === 'dont care') { if (ev.on) K.retired['r:' + ev.rid] = true; else delete K.retired['r:' + ev.rid]; } return; }
-    if (ev.k === 'flag') { if (ev.flag === 'bad sentence' && ev.sid) { if (ev.on) K.retired[ev.sid] = true; else delete K.retired[ev.sid]; } return; }
+    if (ev.k === 'flag') { if ((ev.flag === 'bad sentence' || (ev.type === 'hskSentence' && ev.flag === 'bad item')) && ev.sid) { if (ev.on) K.retired[ev.sid] = true; else delete K.retired[ev.sid]; } return; }
+    // Audio and self-checked sentences have their own likelihoods in the vocabulary model.
+    if (ev.k === 'ans' && (ev.type === 'hskListen' || ev.type === 'hskSentence')) {
+      if (ev.sid != null) K.translated[ev.sid] = Date.parse(ev.t);
+      K.nAns++;
+      return;
+    }
     if (!ev.w) return;
     const r = rec(ev.w);
     if (ev.k === 'mark') {
@@ -256,23 +263,62 @@
   }
   let devices = {};      // device name -> what kind of device it said it was
   let hardRefs = new Set(), okayRefs = new Map();
+  // One catalogue per page and one fit per history revision. Freeze probabilities when
+  // a prompt is shown, before hints, corrections, other tabs' answers or a batch grade.
+  let bank, trained;
+  function studyBank() {
+    if (!bank) {
+      const list = words.filter(x => !x.extra && x.lv <= (D.dataLevel || 6));
+      list.sort((a, b) => (b.usage || 0) - (a.usage || 0) || a.lv - b.lv || a.i - b.i);
+      bank = window.HanyuModel.catalog(list, S, D.level, D);
+      bank.list = list;
+    }
+    return bank;
+  }
+  function predictors() {
+    return trained || (trained = forecasts.train(studyBank(), events, Date.now(), st.dev, openedAt));
+  }
+  function anticipate(task) {
+    if (task.forecast) return;
+    const t = task.started;
+    if (task.type === 'reading') {
+      const passages = predictors().at(t, 'passage');
+      task.forecast = passages.predict({ k: 'read', rid: task.item.id });
+      if (task.parts?.qs) task.questions = task.parts.qs.map(q => passages.predict({ k: 'read', rid:q.id }));
+      const ws = task.ws || task.parts?.ws;
+      if (ws?.length) {
+        const gaps = predictors().at(t, 'gap');
+        task.gaps = new Map(ws.map(w => [w, gaps.predict({ w, type: 'gap' })]));
+      }
+      if (task.parts?.tw) task.typed = predictors().at(t,'typedGap').predict({ w: task.parts.tw, type: 'typedGap' });
+    } else task.forecast = predictors().at(t, task.type).predict({ w: task.word, type: task.type, check: task.check });
+  }
   function rebuild() {
+    trained = null;
     K = blank(); devices = {};
     const undone = new Set(events.filter(e => e.k === 'undo').map(e => e.ref));
     hardRefs = new Set(events.filter(e => e.k === 'hard' && !undone.has(e.id)).map(e => e.ref));      // right answers you said were hard
     okayRefs = new Map(events.filter(e => e.k === 'okay' && !undone.has(e.id)).map(e => [e.ref, e]));     // answers you said were basically right
     events.forEach(e => { if (!undone.has(e.id)) apply(e); });
     if (idle === 'lessons') refreshLessonScores();
+    if (hsk) hsk.model = null;
     if (idle === 'hsk') refreshHskScores();
-    hsk?.last?.refresh();
+    hsk?.last?.refresh?.();
   }
   // Practice and /vocab/ can be open in separate tabs with the same device and sequence number.
   const logSession = Math.random().toString(36).slice(2, 11);
   function log(ev) {
     ev.t = new Date().toISOString(); ev.id = st.dev + '-' + (++st.seq) + '-' + logSession; ev.dev = st.dev; ev.tz = new Date().getTimezoneOffset();
+    if (ev.k === 'ans' || ev.k === 'read') {
+      const f = ev.forecast || (ev.hsk && current?.forecast);
+      if (f) ev.forecast = forecasts.stamp(f, ev);
+      if (ev.type !== 'hskSentence') ev.outcome = forecasts.outcomes(ev)[0];
+    }
     events.push(ev); apply(ev); save();
+    trained = null;
     if (idle === 'lessons' && ev.k === 'mark') refreshLessonScores();
-    if (idle === 'hsk' && ev.k === 'mark') refreshHskScores(hsk.rows.values(), ev.w);
+    if (hsk && ['ans', 'mark', 'look'].includes(ev.k)) hsk.model = null;
+    if (idle === 'hsk' && ev.k === 'mark') refreshHskScores();
     persist([ev]).then(saved => {
       if (ev.hsk && hsk?.receipt?.id === ev.id) {
         hsk.receipt.local = saved;
@@ -455,7 +501,7 @@
     // A sentence is shown at most once in twenty hours, whichever word it is for and whatever the question. (Before
     // 14 October a word with one or two sentences got the same one question after question.) Typing a sentence back
     // from memory therefore only happens on a later day.
-    let c = sentsOf(w).filter(x => { const k = K.sent[x[0]]; return !k || !k.t || Date.now() - k.t > SENT_REST; });
+    let c = sentsOf(w).filter(([id]) => Date.now() - Math.max(K.sent[id]?.t || 0, K.translated[id] || 0) > SENT_REST);
     if (opt.seenOnly) c = c.filter(x => K.sent[x[0]] && K.sent[x[0]].seen);      // met before
     if (opt.needHit) c = c.filter(x => x[1] >= 0);
     if (opt.short) c = c.filter(x => !S[x[0]].long);      // longer sentences are for reading and gaps, not for tiles or retyping
@@ -795,12 +841,12 @@
   let vocabBack = null, leavingVocab = false;
   let hsk = null;
   document.addEventListener('keydown', e => {
-    if (e.isComposing || e.keyCode === 229) return;
+    if (e.isComposing || e.keyCode === 229 || document.querySelector('dialog[open]')) return;
     if (hsk && e.key === 'Escape' && e.target.type === 'search' && e.target.value) return;
     if (e.key === 'Escape' && vocabBack) { e.preventDefault(); return backFromVocab(); }
     if (!$('menu').hidden) return;
     if (hsk && (e.repeat || e.altKey || e.ctrlKey || e.metaKey || !$('wordmenu').hidden)) return;
-    if (hsk && e.key === 'Enter' && (e.target.tagName === 'BUTTON' || e.target.closest('.hsk-last'))) return;
+    if (hsk && (e.target.tagName === 'SELECT' || (e.key === 'Enter' && (e.target.tagName === 'BUTTON' || e.target.closest('.hsk-last'))))) return;
     if (e.key === 'Enter' && onEnter) { e.preventDefault(); onEnter(); }
     else if (onDigit && (hsk ? /^[0-9]$/ : /^[1-4]$/).test(e.key) && document.activeElement.tagName !== 'INPUT') {
       e.preventDefault();
@@ -864,6 +910,7 @@
   }
   function exitHsk() {
     if (!hsk) return;
+    stopHskAudio();
     hsk.last?.flush();
     hsk.observer?.disconnect();
     hsk = null;
@@ -1063,7 +1110,7 @@
     const before = rec(w), first = before.stage === 'none' && !before.started;
     const ok = r.mark === 'right' || r.mark === 'hard', unsure = r.mark === 'unsure';
     const res = unsure ? {} : ok ? RIGHT_RES[type]() : { [TASK[type].part]: T(false, type === 'vocabChoice' ? 'choice' : 'typed') };
-    return log({ k: 'ans', w, type, ...(!unsure ? { part: TASK[type].part } : {}), reason: first ? 'findout' : null,
+    return log({ k: 'ans', w, type, forecast: r.forecast, ...(!unsure ? { part: TASK[type].part } : {}), reason: first ? 'findout' : null,
       sid: null, verdict: unsure ? 'unchecked' : ok ? 'right' : 'wrong', res, ans: r.ans,
       shown: r.shown ?? (r.dir === 'zh' ? w : (r.lesson?.en || byWord[w].short)),
       ...(r.hsk ? { hsk: r.hsk, picked: r.picked ?? null, hintLetters: r.hintLetters } : {}),
@@ -1079,9 +1126,11 @@
     if (!rows.length) return toast(lessonOnly ? 'No lesson words are available to test right now.' : 'No words to test right now.');
     const title = lessonOnly ? 'Chinese lesson vocab test' : 'vocab test';
     const started = Date.now();
+    const batch = { zh: predictors().at(started, 'vocabMean'), en: predictors().at(started, 'vocabWord') };
     const table = el('div', { class: 'vt' }, el('div', { class: 'vrow head' }, el('span', { text: '' }), el('span', { text: 'Your answer' }), el('span', { class: 'c', text: "don't know" })));
     rows.forEach(r => {
       const word = byWord[r.w];
+      r.forecast = batch[r.dir].predict({ w: r.w, type: r.dir === 'zh' ? 'vocabMean' : 'vocabWord' });
       r.inp = textInput(r.dir === 'zh' ? 'English' : '汉字', r.dir === 'zh');
       r.idk = el('input', { type: 'checkbox', title: "I don't know" });
       r.idk.addEventListener('change', () => { r.inp.disabled = r.idk.checked; });
@@ -1146,29 +1195,128 @@
     $('menu').hidden = $('wordmenu').hidden = true;
     document.title = 'HSK vocab · 汉语';
     document.body.classList.add('hsk-page');
-    const list = words.filter(x => !x.extra && x.lv <= (D.dataLevel || 6));
-    // Older cached downloads have only the frequency order within each level.
-    list.sort((a, b) => (b.usage || 0) - (a.usage || 0) || a.lv - b.lv || a.i - b.i);
-    hsk = { list, reverse: !!st.hskReverse, query: '', expanded: new Set() };
+    const bank = studyBank();
+    hsk = { list: bank.list, reverse: !!st.hskReverse, listening: !!st.hskListening, kind: st.hskKind || 'adaptive',
+      bank, query: '', expanded: new Set(), recent: [], skipped: [] };
     showHskList();
   }
 
-  function hskHeader(test, find) {
-    const flip = () => {
-      hsk.reverse = st.hskReverse = !hsk.reverse;
-      save();
-      if (!test) return showHskList(hskTopRow());
-      showHskTest(current.index);
+  const skillName = { m: 'Chinese → English', r: 'English → Chinese', l: 'Listening' };
+  const hskSkill = () => hsk.listening ? 'l' : hsk.reverse ? 'r' : 'm';
+  const hskModel = () => hsk.model || (hsk.model = predictors().at(Date.now()));
+  const pct = p => Math.round(100 * p);
+  const hskPct = (w, skill) => pct(hskModel().score(w, skill).p);
+
+  function showModels() {
+    const { groups } = predictors(), byId = new Map(events.map(e => [e.id, e]));
+    const task = current, paused = Date.now();
+    const dialog = el('dialog', { class: 'models', 'aria-label': 'Prediction models', onclose: () => {
+      if (task && current === task && !task.done) task.started += Date.now() - paused;
+      dialog.remove();
+    } });
+    const body = el('div'), tabs = el('div', { class: 'model-row' });
+    const names = [...forecasts.names, 'Combined'];
+    const label = { right: 'Correct', wrong: 'Incorrect', idk: "Didn't know" };
+    const duration = ms => ms == null ? 'first test' : ms < 60000 ? Math.round(ms / 1000) + 's'
+      : ms < 3600000 ? Math.floor(ms / 60000) + 'm' : ms < 86400000 ? (ms / 3600000).toFixed(1) + 'h' : (ms / 86400000).toFixed(1) + 'd';
+    const mean = xs => xs.reduce((a,b) => a+b, 0) / xs.length;
+    const exportAll = () => {
+      const rows = Object.values(groups).flatMap(g => g.history).sort((a,b) => a.t.localeCompare(b.t))
+        .map(row => {
+          const e = byId.get(row.id);
+          return { ...row, words: e.ws || (e.w ? [e.w] : []), sid: e.sid, rid: e.rid, responseMs: e.ms, hintLetters: e.hintLetters };
+        });
+      const url = URL.createObjectURL(new Blob([JSON.stringify({ names, rows })], { type: 'application/json' }));
+      el('a', { href: url, download: 'hanyu-forecasts.json' }).click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
     };
+    for (const [d, name] of Object.entries({ m:'Read', r:'Write', l:'Listen', other:'Other' })) {
+      tabs.append(el('button', { class:'plain', text:name, 'data-skill':d, onclick: () => draw(d) }));
+    }
+    function draw(d, index = groups[d].history.length - 1) {
+      for (const tab of tabs.children) tab.setAttribute('aria-pressed', String(tab.dataset.skill === d));
+      const { weights, history, memories } = groups[d], row = history[index];
+      const marks = history.flatMap(x => x.marks);
+      const n = [...memories.values()].reduce((s,m) => s+m.count,0);
+      const table = el('table', null, el('thead', null, el('tr', null,
+        ['Model', 'Predicted', 'Bits', 'Avg bits', 'Weight'].map(text => el('th', { text })))));
+      const results = el('tbody');
+      const f = row?.f || (current?.forecast?.skill === d && !current.done ? current.forecast : null);
+      const probs = f ? f.p.map(mean) : [];
+      if (f) probs.push(probs.reduce((s,p,i) => s+f.weights[i]*p,0));
+      for (const [i,name] of names.entries()) {
+        const average = marks.length ? history.reduce((s,h) => s+h.bits[i],0)/marks.length : null;
+        const values = [name, f ? pct(probs[i]) + '%' : '–', row ? row.bits[i].toFixed(2) : '–',
+          average == null ? '–' : average.toFixed(3), weights[i] != null ? (100*weights[i]).toFixed(1) + '%' : ''];
+        results.append(el('tr', null, values.map(text => el('td', { text }))));
+      }
+      table.append(results);
+      const prev = el('button', { class:'plain', text:'‹', 'aria-label':'Earlier prediction', onclick: () => draw(d,index-1) });
+      const next = el('button', { class:'plain', text:'›', 'aria-label':'Later prediction', onclick: () => draw(d,index+1) });
+      prev.disabled = index <= 0;
+      next.disabled = index === history.length - 1;
+      const e = row && byId.get(row.id);
+      const detail = row ? (e.ws ? e.ws.join(' ') + ' · ' + row.marks.filter(m => m === 'right').length + '/' + row.marks.length
+        : [e.w || TASKNAME[row.type] || 'Passage', label[row.marks[0]], row.corrected ? 'corrected' : ''].filter(Boolean).join(' · ')) : '';
+      const latest = row ? el('div', { class:'model-row model-history' }, prev, el('span', { text: (index+1) + '/' + history.length + ' · ' + detail }), next)
+        : el('div', { class:'model-history', text: f ? 'Current question' : 'No scored predictions yet.' });
+      const timing = f ? ['Open ' + duration(f.sinceOpenMs), 'Session ' + duration(f.sessionMs),
+        f.lagMs.length === 1 ? 'Same skill · ' + duration(f.lagMs[0]) : '',
+        f.wordLagMs.length === 1 ? 'Any skill · ' + duration(f.wordLagMs[0]) : ''].filter(Boolean).join('   ·   ') : '';
+      body.replaceChildren(el('p', { text: n.toLocaleString('en') + ' training marks · ' + marks.length + ' scored · ' +
+        marks.filter(m => m === 'wrong').length + ' wrong · ' + marks.filter(m => m === 'idk').length + ' unknown' }),
+        latest, f ? el('div', { class:'model-time', text:timing }) : '', table,
+        el('p', { text:'Predicted is the chance of a correct answer before grading, averaged across words. Bits measure surprise at the actual result. Lower average bits per mark is better.' }),
+        el('details', null, el('summary', { text:'How the models work' }),
+          el('p', { text:'Pooled uses HSK, frequency, shared characters and prior practice. The two memory models give extra weight to either “I don’t know” or wrong attempts.' }),
+          el('p', { text:'Lexical uses word lists, grammar and topic cues. Session adds timing, recent results, hints and previous encounters. Weights update separately for each skill.' }),
+          el('p', { text:'Earlier practice helps train the models. Only predictions recorded before an answer count toward the averages. A session restarts after 30 minutes away.' })));
+    }
+    dialog.append(el('div', { class:'model-row' }, el('h2', { text:'Models' }),
+      el('button', { class:'vlink', text:'Export predictions', onclick:exportAll }),
+      el('button', { class:'plain', text:'Close', onclick: () => dialog.close() })), tabs, body);
+    draw(hsk ? hskSkill() : current?.forecast?.skill || 'm');
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+
+  function hskHeader(test, find) {
+    const change = (key, value) => {
+      const anchor = test ? null : hskTopRow();
+      if (key === 'kind') hsk.kind = st.hskKind = value;
+      if (key === 'audio') hsk.listening = st.hskListening = !hsk.listening;
+      if (key === 'direction') {
+        if (!hsk.listening) hsk.reverse = st.hskReverse = !hsk.reverse;
+        hsk.listening = st.hskListening = false;
+      }
+      save();
+      if (!test) return showHskList(anchor);
+      showHskTest(key !== 'kind' && (current.pinned || hsk.kind === 'order') ? current.index : null);
+    };
+    const mode = el('select', { class: 'hsk-kind', 'aria-label': 'Question selection',
+      onchange: e => change('kind', e.target.value) },
+      el('option', { value: 'adaptive', text: 'Adaptive words' }),
+      el('option', { value: 'sentence', text: 'Sentences' }),
+      el('option', { value: 'order', text: 'In order' }));
+    mode.value = hsk.kind;
+    const sentence = test && current.type === 'hskSentence';
+    const position = test ? el('span', { class: 'muted small hsk-position' },
+      el('span', { class: 'hsk-level', text: sentence ? current.itemLength + ' 字' : 'HSK ' + byWord[current.word].lv }),
+      el('span', { text: sentence ? current.ws.length + ' words' : '#' + (current.index + 1) })) : null;
+    const info = test && hsk.kind !== 'order' ? el('button', { class: 'hsk-gain', text: current.gain.toFixed(2) + ' bits',
+      title: 'Expected information gain', onclick: () => toast(sentence
+        ? 'Estimated uncertainty removed by checking ' + current.ws.length + ' distinct words. Repeated words count once.'
+        : 'Estimated uncertainty removed by one answer. A higher number means a more informative question.') }) : null;
     return el('div', { class: 'hsk-header' },
       el('h1', { text: 'HSK vocab' }),
       el('button', { class: 'plain hsk-mode' + (test ? '' : ' hsk-start'), text: test ? 'View' : 'Test',
-        onclick: () => test ? showHskList(current.index) : showHskTest() }), find,
-      test ? el('span', { class: 'muted small hsk-position' },
-        el('span', { class: 'hsk-level', text: 'HSK ' + byWord[current.word].lv }),
-        el('span', { text: (current.index + 1) + ' / ' + hsk.list.length })) : null,
+        onclick: () => test ? showHskList(current.index) : showHskTest(hsk.query.trim() ? hsk.matches[0] : null) }),
+      find, position, mode, info,
+      el('button', { class: 'plain hsk-models', text: 'Models', onclick: showModels }),
+      el('button', { class: 'plain hsk-listen', text: 'Listen', 'aria-pressed': String(hsk.listening),
+        title: 'Listen and give both Chinese and English', onclick: () => change('audio') }),
       el('button', { class: 'plain hsk-dir', text: hsk.reverse ? 'EN → 中文' : '中文 → EN',
-        title: 'Reverse translation direction', onclick: flip }));
+        title: hsk.listening ? 'Return to text' : 'Reverse translation direction', onclick: () => change('direction') }));
   }
 
   function hskTopRow() {
@@ -1178,29 +1326,39 @@
     return row ? +row.dataset.index : null;
   }
 
-  function refreshHskScores(rows = hsk.rows.values(), changed) {
-    const part = hsk.reverse ? 'r' : 'm', now = new Date();
+  function refreshHskScores(rows = hsk.rows.values()) {
+    const part = hskSkill(), model = hskModel();
     for (const row of rows) {
-      const w = row.dataset.word, r = K.w[w], card = r?.parts[part];
-      if (changed && !w.includes(changed)) continue;
-      const score = partR(w, part, now), value = Math.round(score * 100) + '%';
-      const label = row.querySelector('.hsk-score');
-      const detail = !card ? 'estimate' : card.src === 'said' ? 'marked easy'
-        : card.src === 'implied' ? 'implied by recall' : card.right + ' right, ' + card.wrong + ' wrong';
-      label.textContent = (card ? '' : '≈') + value;
-      label.title = PARTS[part] + ' ' + value + ' · ' + detail + (hskAllowed(w) ? '' : ' · excluded from tests');
-      row.style.setProperty('--score', score * 100 + '%');
-      row.classList.toggle('estimated', !card && r?.mark !== 'unknown');
-      // Whole words and their component characters can have independent practice records.
-      // Only override the word's ink when Hanyu has evidence for the character itself.
+      const w = row.dataset.word;
+      for (const cell of row.querySelectorAll('.hsk-score')) {
+        const d = cell.dataset.skill, result = model.score(w, d);
+        const value = pct(result.p) + '%';
+        cell.textContent = (result.n ? '' : '≈') + value;
+        cell.title = skillName[d] + ' ' + value + ' · 90% interval ' + pct(result.low) + '–' + pct(result.high) +
+          '% · ' + (result.n ? result.n + (result.n === 1 ? ' observation' : ' observations') : 'estimate only') +
+          (hskAllowed(w) ? '' : ' · excluded from tests');
+        cell.setAttribute('aria-label', w + ' · ' + cell.title);
+        cell.classList.toggle('active', d === part);
+        if (d === part) {
+          row.style.setProperty('--score', value);
+          row.classList.toggle('estimated', !result.n);
+        }
+      }
       if (w.length > 1) row.querySelector('.hsk-hanzi').replaceChildren(...[...w].map(ch => {
-        const record = K.w[ch];
-        if (!record?.parts[part] && record?.mark !== 'unknown') return ch;
-        const pct = Math.round(100 * partR(ch, part, now)) + '%';
-        return el('span', { class: 'hsk-char', text: ch, style: '--score:' + pct,
-          title: ch + ' · ' + PARTS[part] + ' ' + pct });
+        if (!hsk.bank.entries.has(ch) || !model.score(ch, part).n) return ch;
+        const value = hskPct(ch, part) + '%';
+        return el('span', { class: 'hsk-char', text: ch, style: '--score:' + value,
+          title: ch + ' · ' + skillName[part] + ' ' + value });
       }));
     }
+  }
+
+  function hskSource(s) {
+    const source = s.src === 'gw' ? 'AllSet Learning Chinese Grammar Wiki'
+      : s.src === 'ted' ? 'TED · OPUS TED2020 · CC BY-NC-ND' : 'Tatoeba #' + s.id + ' · ' + s.by + ' · CC BY 2.0 FR';
+    const url = s.src === 'gw' ? D.grammar?.[s.g?.[0]?.[0]]?.u || 'https://resources.allsetlearning.com/chinese/grammar/'
+      : s.src === 'ted' ? 'https://opus.nlpl.eu/TED2020/' : 'https://tatoeba.org/en/sentences/show/' + s.id;
+    return el('a', { class: 'src', href: url, target: '_blank', rel: 'noopener', text: source });
   }
 
   function hskExamples(word, meaning) {
@@ -1220,12 +1378,9 @@
         const zh = el('div', { class: 'zh', lang: 'zh-CN' },
           s.t.map(t => t.w === word.w ? el('b', { text: t.w }) : t.w));
         const en = el('div', { text: s.en });
-        const source = s.src === 'gw' ? 'AllSet Learning Chinese Grammar Wiki'
-          : s.src === 'ted' ? 'TED · OPUS TED2020 · CC BY-NC-ND' : 'Tatoeba #' + s.id + ' · ' + s.by + ' · CC BY 2.0 FR';
-        const url = s.src === 'gw' ? D.grammar?.[s.g?.[0]?.[0]]?.u || 'https://resources.allsetlearning.com/chinese/grammar/'
-          : s.src === 'ted' ? 'https://opus.nlpl.eu/TED2020/' : 'https://tatoeba.org/en/sentences/show/' + s.id;
-        return el('div', { class: 'hsk-example', title: source }, hsk.reverse ? [en, zh] : [zh, en],
-          open ? el('a', { href: url, target: '_blank', rel: 'noopener', text: source }) : null);
+        const source = hskSource(s);
+        return el('div', { class: 'hsk-example', title: source.textContent }, hsk.reverse ? [en, zh] : [zh, en],
+          open ? source : null);
       });
       const more = el('button', { class: 'hsk-more', 'aria-expanded': String(open),
         text: open ? '−' : examples.length === 1 ? '…' : '+' + (examples.length - 1),
@@ -1254,18 +1409,20 @@
     const row = el('li', { class: 'hsk-row', 'data-word': w, 'data-index': index },
       el('div', { class: 'hsk-meta' }, rank, el('span', { class: 'hsk-level', text: 'HSK ' + word.lv })),
       el('div', { class: 'hsk-terms' }, hsk.reverse ? [en, zh] : [zh, en]),
-      hskExamples(word, en), el('span', { class: 'hsk-score' }));
+      hskExamples(word, en), el('div', { class: 'hsk-scores' }, Object.keys(skillName).map(d =>
+        el('button', { class: 'hsk-score', 'data-skill': d, onclick: e => toast(e.currentTarget.getAttribute('aria-label')) }))));
     hsk.rows.set(w, row);
     return row;
   }
 
   function showHskList(anchor) {
+    stopHskAudio();
     hsk.last?.flush();
     if (anchor != null && !hsk.matches?.includes(anchor)) hsk.query = '';
-    current = null; idle = 'hsk';
+    current = null; idle = 'hsk'; hsk.model = null;
     main.classList.add('hsk-list');
     main.classList.toggle('hsk-reverse', hsk.reverse);
-    const search = el('input', { type: 'search', placeholder: '汉字, pinyin, English or #', 'aria-label': 'Find vocabulary',
+    const search = el('input', { type: 'search', placeholder: 'Search', title: 'Search by word, pinyin, English or rank', 'aria-label': 'Find vocabulary',
       autocomplete: 'off', value: hsk.query, oninput: () => { hsk.query = search.value; draw(); window.scrollTo(0, 0); } });
     const count = el('span', { class: 'muted small', 'aria-live': 'polite' });
     const table = el('ol', { class: 'hsk-words' });
@@ -1274,7 +1431,10 @@
     const header = hskHeader(false, el('div', { class: 'hsk-find' }, search, count));
     const columns = el('div', { class: 'hsk-columns' }, el('span', { title: 'Frequency rank', text: '#' }), el('span', { text: 'Level' }),
       hsk.reverse ? [en, zh] : [zh, en], el('span', { class: 'hsk-example-label', text: 'Examples' }),
-      el('span', { text: hsk.reverse ? 'Recall' : 'Meaning' }));
+      el('div', { class: 'hsk-scores' }, ['Read', 'Write', 'Listen'].map((text, i) => {
+        const d = Object.keys(skillName)[i];
+        return el('span', { class: d === hskSkill() ? 'active' : '', title: skillName[d], text });
+      })));
     const empty = el('p', { class: 'muted small', text: 'No matching words.' });
     let cursor = 0;
     // Keep a long scrollable list without building thousands of offscreen examples at startup.
@@ -1361,15 +1521,38 @@
   }
 
   function nextHskWord() {
-    const index = (current.index + 1) % hsk.list.length;
-    if (st.hskNext !== hsk.list[index].w) { st.hskNext = hsk.list[index].w; save(); }
+    if (current.type === 'hskSentence') hsk.skipped = [...hsk.skipped.slice(-15), current.sent.id];
+    else hsk.recent = [...hsk.recent.slice(-7), current.word];
+    if (hsk.kind === 'order') {
+      st.hskNext = hsk.list[(current.index + 1) % hsk.list.length].w;
+      save();
+    }
     if (window.__reloadWanted) return location.reload();
-    showHskTest(index, current.done);
+    showHskTest(null, current.done);
   }
 
   function showHskTest(index, announce = false) {
-    const list = hsk.list;
-    if (index == null) index = hsk.query.trim() ? hsk.matches[0] : Math.max(0, list.findIndex(x => x.w === st.hskNext));
+    stopHskAudio();
+    hsk.last?.flush();
+    const list = hsk.list, part = hskSkill(), pinned = index != null;
+    const model = hsk.model = predictors().at(Date.now(), hsk.kind === 'sentence' ? 'hskSentence' : undefined);
+    hsk.observer?.disconnect();
+    hsk.rows.clear();
+    idle = null;
+    main.classList.remove('hsk-list', 'hsk-reverse');
+    const notice = el('div', { class: 'hsk-notice', role: 'status' }, announce ? hsk.last.notice : null);
+    if (hsk.kind === 'sentence') {
+      const item = model.bestSentence(part, hskAllowed, K.retired, hsk.skipped, pinned ? list[index].w : null);
+      if (!item) {
+        showHskList(index);
+        return toast(pinned ? 'No available 10–20 character sentence for this word.' : 'No fresh sentences available. Try words instead.');
+      }
+      const task = current = { hsk: true, type: 'hskSentence', part, sent: item.s, itemLength: item.length,
+        ws: item.ws, gain: item.gain, forecast: model.predict({ type: 'hskSentence', skill: part, ws: item.ws }), started: Date.now(), done: false };
+      return hskTranslation(task, notice);
+    }
+    if (index == null) index = hsk.kind === 'order' ? Math.max(0, list.findIndex(x => x.w === st.hskNext))
+      : model.bestWord(part, hskAllowed, hsk.recent)?.i ?? 0;
     const start = index;
     while (!hskAllowed(list[index].w)) {
       index = (index + 1) % list.length;
@@ -1378,24 +1561,22 @@
         return toast('All words are excluded from tests.');
       }
     }
-    hsk.observer?.disconnect();
-    hsk.rows.clear();
-    idle = null;
-    main.classList.remove('hsk-list', 'hsk-reverse');
     const word = list[index], reverse = hsk.reverse;
-    if (st.hskNext !== word.w) { st.hskNext = word.w; save(); }
-    const type = reverse ? 'vocabWord' : 'vocabChoice';
-    const task = current = { hsk: true, index, word: word.w, type, part: TASK[type].part,
-      started: Date.now(), done: false, hintLetters: 0 };
+    if (hsk.kind === 'order' && st.hskNext !== word.w) { st.hskNext = word.w; save(); }
+    const type = hsk.listening ? 'hskListen' : reverse ? 'vocabWord' : 'vocabChoice';
+    const task = current = { hsk: true, index, word: word.w, type, part, pinned,
+      forecast: model.predict({ type, skill: part, w: word.w }), before: hskPct(word.w, part),
+      gain: model.score(word.w, part).gain, started: Date.now(), done: false, hintLetters: 0 };
+    if (hsk.listening) return hskTranslation(task, notice);
     const opts = reverse ? null : hskOptions(word);
     const submit = (ans, result, picked) => {
       if (task.done || current !== task || leavingVocab) return;
       task.done = true;
       hsk.last?.flush();
-      const before = Math.round(100 * partR(word.w, task.part, new Date()));
-      st.hskNext = list[(index + 1) % list.length].w;
+      const before = task.before;
+      if (hsk.kind === 'order') st.hskNext = list[(index + 1) % list.length].w;
       st.counter++;
-      const ev = recordVocabAnswer({ w: word.w, type, ans, mark: result, auto: result, picked, hsk: { level: word.lv, rank: index + 1 },
+      const ev = recordVocabAnswer({ w: word.w, type, ans, mark: result, auto: result, picked, hsk: { level: word.lv, rank: index + 1, mode: hsk.kind, bits: +task.gain.toFixed(5) },
         hint: task.hint, hintLetters: task.hintLetters, shown: reverse ? hskEnglish(word) : opts.map(x => x.w) },
         Date.now() - task.started);
       hsk.last = hskResult(ev, before);
@@ -1407,7 +1588,6 @@
       el('button', { class: 'idk', text: "✗ I don't know", onclick: idkNow }),
       el('button', { class: 'know', text: 'Trivially easy', onclick: () => mark(word.w, 'easy') }));
     const header = hskHeader(true);
-    const notice = el('div', { class: 'hsk-notice', role: 'status' }, announce ? hsk.last.notice : null);
     // Starting the same word again from the list must not show its solution.
     const previous = hsk.last?.w === word.w ? null : hsk.last?.footer;
     const display = (...question) => renderScreen(header, [notice, ...question, controls, previous]);
@@ -1435,6 +1615,163 @@
     }
   }
 
+  // Audio stays on the learner's device. No prompt or answer goes to a speech service.
+  let playing = null;
+  function stopHskAudio() {
+    if (!playing) return;
+    playing = null;
+    window.speechSynthesis?.cancel();
+  }
+  function audioPrompt(task, text, ready) {
+    const synth = window.speechSynthesis;
+    const play = el('button', { class: 'plain hsk-play', text: '▶ Play Mandarin' });
+    const status = el('span', { class: 'muted small', role: 'status' });
+    const panel = el('div', { class: 'hsk-audio' }, play, status);
+    if (synth && !synth.getVoices().length) {
+      // Chrome may populate the list after the first playback request.
+      synth.addEventListener?.('voiceschanged', () => {
+        if (current === task && !task.done && !task.plays && !playing && play.isConnected) play.click();
+      }, { once: true });
+    }
+    play.onclick = () => {
+      if (current !== task) return;
+      stopHskAudio();
+      const voices = (synth?.getVoices() || []).filter(v => v.localService);
+      const voice = voices.find(v => /^(zh[-_](CN|Hans)|cmn)/i.test(v.lang)) ||
+        voices.find(v => /^zh([_-](TW|Hant|SG))?$/i.test(v.lang));
+      if (!voice || !window.SpeechSynthesisUtterance) {
+        status.textContent = 'No local Mandarin voice found. Enable one on this device and retry.';
+        return;
+      }
+      const line = playing = new SpeechSynthesisUtterance(text);
+      line.voice = voice; line.lang = voice.lang; line.rate = .9;
+      const finish = ok => {
+        if (playing !== line || current !== task) return;
+        playing = null;
+        play.textContent = ok ? '▶ Replay' : '▶ Retry';
+        status.textContent = ok ? '' : 'Audio unavailable. Check your Mandarin voice and retry.';
+        if (ok) { task.plays++; ready(); }
+      };
+      line.onend = () => finish(true);
+      line.onerror = () => finish(false);
+      status.textContent = 'Playing…';
+      try { synth.speak(line); } catch (e) { finish(false); }
+    };
+    return panel;
+  }
+
+  // Free translations have many valid forms. Compare with the reference and mark missed words.
+  function hskTranslation(task, notice) {
+    const s = task.sent, audio = task.part === 'l', recall = task.part === 'r';
+    const zh = s ? s.zh : task.word, en = s ? s.en : byWord[task.word].def;
+    const ws = s ? task.ws : [task.word], missed = new Set(), unknown = new Set();
+    const header = hskHeader(true), area = el('div', { class: 'hsk-translation' });
+    const skip = el('button', { class: 'plain', text: 'Skip', onclick: nextHskWord });
+    const chinese = textInput('Chinese (optional)'), english = textInput('English (optional)', true);
+    chinese.setAttribute('aria-label', 'Chinese translation');
+    english.setAttribute('aria-label', 'English translation');
+    let shown = false, elapsed = 0;
+    task.plays = 0;
+    const finish = () => {
+      if (!shown || current !== task || task.done || leavingVocab) return;
+      task.done = true;
+      hsk.last?.flush();
+      const before = task.before;
+      const correct = !missed.size;
+      st.counter++;
+      if (hsk.kind === 'order') st.hskNext = hsk.list[(task.index + 1) % hsk.list.length].w;
+      const ev = log({ k: 'ans', type: task.type, skill: task.part, sid: s?.id ?? null,
+        ...(s ? { ws, missed: [...missed], unknown: [...unknown] } : { w: task.word, part: 'l', idk: unknown.has(task.word) }),
+        ans: [chinese.value.trim(), english.value.trim()].filter(Boolean).join(' · '),
+        zhAnswer: chinese.value.trim(), enAnswer: english.value.trim(), ms: elapsed, plays: task.plays,
+        verdict: correct ? 'right' : 'wrong', res: s ? {} : { l: T(correct, 'self') },
+        hsk: { ...(s ? { length: task.itemLength } : { level: byWord[task.word].lv, rank: task.index + 1 }),
+          mode: hsk.kind, bits: +task.gain.toFixed(5) } });
+      hsk.last = s ? sentenceResult(ev, s) : hskResult(ev, before);
+      nextHskWord();
+    };
+    const reveal = el('button', { class: 'primary', text: 'Show answer', onclick: compare });
+    const idk = s ? null : el('button', { class: 'plain idk', text: "I don't know", onclick: () => {
+      if (!task.plays || task.done || current !== task) return;
+      if (!shown) elapsed = Date.now() - task.started;
+      shown = true;
+      missed.add(task.word);
+      unknown.add(task.word);
+      finish();
+    } });
+    reveal.disabled = audio;
+    if (idk) idk.disabled = true;
+    function compare() {
+      if (shown || current !== task || reveal.disabled) return;
+      shown = true;
+      elapsed = Date.now() - task.started;
+      stopHskAudio();
+      const answer = [chinese.value.trim(), english.value.trim()].filter(Boolean).join(' · ');
+      const line = el('div', { class: 'hsk-reference zh', lang: 'zh-CN', text: zh });
+      const saveGrade = el('button', { class: 'primary', text: s ? 'All correct' : 'Both correct', onclick: finish });
+      const targets = el('div', { class: 'hsk-tokens' });
+      for (const w of ws) {
+        const button = el('button', { class: 'plain zh', text: w, 'aria-pressed': 'false',
+          title: readings(w) + ' · ' + byWord[w].def, onclick: () => {
+            if (unknown.has(w)) { unknown.delete(w); missed.delete(w); }
+            else if (missed.has(w)) unknown.add(w);
+            else missed.add(w);
+            const mark = unknown.has(w) ? 'unknown' : missed.has(w) ? 'wrong' : 'correct';
+            button.dataset.mark = mark;
+            button.setAttribute('aria-label', w + ' · ' + mark);
+            button.setAttribute('aria-pressed', String(missed.has(w)));
+            saveGrade.textContent = missed.size ? 'Save · ' + missed.size + ' missed' : 'All correct';
+          } });
+        targets.append(button);
+      }
+      const missAll = el('button', { class: 'plain', text: s ? 'Missed all' : 'Incorrect', onclick: () => {
+        ws.forEach(w => missed.add(w)); finish();
+      } });
+      const reference = el('div', { class: 'hsk-compare' }, line,
+        s ? pinyinLine(s) : el('div', { class: 'pinyin small', text: readings(task.word) }),
+        el('div', { text: en }), answer ? el('div', { class: 'muted small', text: 'Your answer · ' + answer }) : null,
+        s ? hskSource(s) : null);
+      area.replaceChildren(reference);
+      if (s) area.append(el('div', { class: 'prompt', text:
+        (audio ? 'Check both Chinese and English. ' : '') + 'Tap once for wrong, twice for unknown, again for correct.' }), targets);
+      area.append(el('div', { class: 'hsk-grade' }, saveGrade, missAll, idk, skip));
+      onEnter = finish;
+    }
+    const prompt = audio ? audioPrompt(task, zh, () => { reveal.disabled = false; if (idk) idk.disabled = false; })
+      : el('div', { class: 'hsk-question' + (recall ? '' : ' zh'), text: recall ? en : zh });
+    area.append(prompt, el('div', { class: 'prompt', text: audio ? 'Recall both the Chinese and the English meaning.'
+      : recall ? 'Translate into Chinese.' : 'Translate into English.' }));
+    if (audio || recall) area.append(chinese);
+    if (audio || !recall) area.append(english);
+    area.append(el('div', { class: 'hsk-grade' }, reveal, idk, skip));
+    idkNow = compare;
+    const previous = hsk.last?.w && ws.includes(hsk.last.w) ? null : hsk.last?.footer;
+    renderScreen(header, [notice, area, previous]);
+    onEnter = () => {
+      if (audio && document.activeElement === chinese) return english.focus();
+      compare();
+    };
+    if (audio) prompt.querySelector('button').click();
+    else if (matchMedia('(pointer: fine)').matches) (recall ? chinese : english).focus();
+  }
+
+  function sentenceResult(ev, s) {
+    const receipt = hsk.receipt = { id: ev.id, label: el('span', { class: 'hsk-receipt' }) };
+    updateHskReceipt();
+    const correct = ev.ws.length - ev.missed.length, wrong = ev.missed.filter(w => !ev.unknown.includes(w));
+    const notice = el('span', { class: ev.missed.length ? 'wrong' : 'right',
+      text: ev.missed.length ? correct + ' / ' + ev.ws.length + ' correct' : 'Correct' });
+    const feedback = feedbackBits(() => ({ ref: ev.id, sid: ev.sid, type: ev.type, ans: ev.ans }), 'last sentence');
+    const review = el('details', { class: 'hsk-review' },
+      el('summary', { text: correct + '/' + ev.ws.length + ' · ' + s.zh }), el('div', { text: s.en }),
+      wrong.length ? el('div', { text: 'Wrong · ' + wrong.join(' · ') }) : null,
+      ev.unknown.length ? el('div', { text: 'Unknown · ' + ev.unknown.join(' · ') }) : null,
+      ev.ans ? el('div', { text: 'Your answer · ' + ev.ans }) : null, hskSource(s));
+    const footer = el('section', { class: 'hsk-last', 'aria-label': 'Previous sentence' },
+      el('div', { class: 'hsk-summary' }, review, receipt.label), feedback.parts);
+    return { notice, footer, flush: feedback.flush };
+  }
+
   function updateHskReceipt() {
     const receipt = hsk?.receipt;
     if (!receipt) return;
@@ -1445,14 +1782,14 @@
 
   // The next prompt is live immediately. All controls below it belong to the answer just logged.
   function hskResult(ev, before) {
-    const w = ev.w, word = byWord[w], right = ev.verdict === 'right', part = TASK[ev.type].part;
-    const after = Math.round(100 * partR(w, part, new Date()));
+    const w = ev.w, word = byWord[w], right = ev.verdict === 'right', part = ev.skill || TASK[ev.type].part;
+    const after = hskPct(w, part);
     const delta = after - before;
     const notice = el('span', { class: right ? 'right' : 'wrong' }, right ? 'Correct' : 'Incorrect');
     // A first miss can replace a low prior with a higher score. Never present that as a gain.
     if (right ? delta > 0 : delta < 0) {
       notice.append(el('b', { class: 'hsk-delta', text: (delta > 0 ? '+' : '−') + Math.abs(delta) + '%',
-        title: PARTS[part] + ' ' + before + '% → ' + after + '%' }));
+        title: skillName[part] + ' ' + before + '% → ' + after + '%' }));
     }
     const receipt = hsk.receipt = { id: ev.id, label: el('span', { class: 'hsk-receipt' }) };
     updateHskReceipt();
@@ -1470,7 +1807,7 @@
       ev.verdict === 'unchecked' ? el('div', { text: 'Possible alternative. No penalty.' }) : null,
       word.s.length ? hskExamples(word) : null);
     const feedback = feedbackBits(() => ({ ref: ev.id, w, type: ev.type, ans: ev.ans }), w);
-    const offers = right ? rightOffers(w, rec(w), ev)
+    const offers = ev.type === 'hskListen' ? (right ? null : okayBar([ev])) : right ? rightOffers(w, rec(w), ev)
       : missedOffers(w, rec(w), ev, ev.verdict === 'unchecked' ? 'unchecked' : 'missed');
     const care = careBar(w, null, feedback.flush, () => { care.hidden = true; });
     const footer = el('section', { class: 'hsk-last', 'aria-label': 'Previous answer', 'data-word': w },
@@ -1739,7 +2076,8 @@
   // after a typed answer marked wrong or not checked: "Basically right" (counted as right; tap again to undo)
   const RIGHT_RES = { retype: () => ({ u: T(true) }), typeBack: () => ({ r: T(true), s: T(true) }), typedGap: () => ({ r: T(true), s: T(true) }),
     tilesType: () => ({ r: T(true), s: T(true) }), meaningToWord: () => ({ r: T(true), s: T(true) }), gap: () => ({ m: T(true, 'choice') }), tiles: () => ({ u: T(true) }),
-    vocabMean: () => ({ m: T(true) }), vocabChoice: () => ({ m: T(true, 'choice') }), vocabWord: () => ({ r: T(true), s: T(true), m: T(true, 'implied') }) };
+    vocabMean: () => ({ m: T(true) }), vocabChoice: () => ({ m: T(true, 'choice') }), vocabWord: () => ({ r: T(true), s: T(true), m: T(true, 'implied') }),
+    hskListen: () => ({ l: T(true, 'self') }) };
   // "I was right": for any answer the app marked wrong or could not check (your sentence was also good Chinese, your
   // order also works). The answers it covers are counted as right from then on; tap again to undo.
   function okayButton(evs) {
@@ -1800,6 +2138,7 @@
 
   function showTask(task) {
     current = task;
+    anticipate(task);
     VIEWS[task.type](task, (...kids) => screen(task.extra ? 'caught up · extra practice' : '', ...kids, idkButton()));
   }
   const T = (ok, how) => ({ ok, how: how || 'typed' });
@@ -2011,7 +2350,7 @@
     const stageBefore = before.stage;
     const pred = {};          // the chance the app gave each part just before this answer
     Object.keys(res).forEach(p => { pred[p] = before.parts[p] ? +retr(before.parts[p], new Date()).toFixed(3) : null; });
-    out.ev = log({ k: 'ans', w, type: task.type, part: task.part, reason: task.reason, sid: task.sent ? task.sent.id : null, rid: task.item ? task.item.id : undefined, sense: task.sense,
+    out.ev = log({ k: 'ans', w, forecast: task.forecast, type: task.type, part: task.part, reason: task.reason, sid: task.sent ? task.sent.id : null, rid: task.item ? task.item.id : undefined, sense: task.sense,
       verdict: out.verdict, res, sres: out.sres || null, ans: out.answer, shown: out.shown, picked: out.picked, typed: out.typed,
       ms: Date.now() - task.started, idk: !!out.idk, hint: !!task.hint, tapped: task.tapped,
       prior: !before.intro && stageBefore === 'none' && !task.hint,       // "knew it already" only counts without the hint
@@ -2245,6 +2584,7 @@
     if (f.step === 'more') return showReading(item, true);
     if (f.step === 'bank') {
       const task = current = { word: null, type: 'reading', item, step: 'bank', ws: f.ws, at: f.at, started: Date.now(), done: false };
+      anticipate(task);
       const odd = distractorWords(f.ws[0], 1, new Set(item.t)).map(x => x.w);
       const bank = shuffle(f.ws.concat(odd)), filled = f.ws.map(() => null);
       const host = el('div'), chips = el('div', { class: 'chips bankchips' });
@@ -2262,7 +2602,7 @@
         const ms = Date.now() - task.started, refs = [];
         f.ws.forEach((w, i) => {
           const ok = filled[i] === w, before = rec(w);
-          refs.push(log({ k: 'ans', w, type: 'gap', part: 'm', reason: before.stage === 'none' && !before.started ? 'findout' : null, sid: null, rid: item.id, step: 'bank',
+          refs.push(log({ k: 'ans', w, forecast: task.gaps.get(w), type: 'gap', part: 'm', reason: before.stage === 'none' && !before.started ? 'findout' : null, sid: null, rid: item.id, step: 'bank',
             verdict: ok ? 'right' : 'wrong', res: { m: T(ok, 'choice') }, ans: filled[i], shown: bank, ms, p: +pRight(w, 'gap', new Date()).toFixed(3) }));
         });
         st.counter += f.ws.length - 1;
@@ -2277,6 +2617,7 @@
     }
     if (f.step === 'word') {
       const task = current = { word: f.w, type: 'typedGap', part: 'r', reason: null, extra: false, check: false, sent: null, sense: -1, started: Date.now(), done: false, item, at: f.at };
+      anticipate(task);
       const inp = textInput('the missing word, in characters');
       const go = () => {
         const v = normZh(inp.value); if (!v) return;
@@ -2291,6 +2632,7 @@
       onEnter = go; inp.focus();
     } else {
       const task = current = { word: null, type: 'reading', item, step: 'sentence', span: f.span, started: Date.now(), done: false };
+      anticipate(task);
       const want = item.t.slice(f.span[0], f.span[1]).join(''), inp = textInput('the missing sentence');
       const names = [...new Set(item.t.slice(f.span[0], f.span[1]).filter(w => !byWord[w] && GL[w] && /^[A-Z]/.test(GL[w][0])))];
       const go = () => { const v = normZh(inp.value); if (!v) return; finishReading(task, { ok: v === normZh(want), ans: v }); };
@@ -2322,6 +2664,7 @@
   function showPassage(item, again) {
     const p0 = again || passageParts(item), parts = Object.assign({}, p0, { ws: [], tw: null, tat: -1 });      // the gaps come in the later steps
     const task = current = { word: null, type: 'reading', item, multi: true, parts, started: Date.now(), done: false };
+    anticipate(task);
     follow = [];
     const ws = parts.ws, at = ws.map(w => parts.body.indexOf(w));
     const odd = ws.length ? distractorWords(ws[0], 1, new Set(item.t)).map(x => x.w) : [];
@@ -2346,17 +2689,17 @@
       const ms = Date.now() - task.started, out = { filled: filled.slice(), typed: inp ? normZh(inp.value) : '', chosen: chosen.slice(), refs: [] };
       ws.forEach((w, i) => {
         const ok = filled[i] === w, before = rec(w);
-        log({ k: 'ans', w, type: 'gap', part: 'm', reason: before.stage === 'none' && !before.started ? 'findout' : null, sid: null, rid: item.id, step: 'bank',
+        log({ k: 'ans', w, forecast: task.gaps.get(w), type: 'gap', part: 'm', reason: before.stage === 'none' && !before.started ? 'findout' : null, sid: null, rid: item.id, step: 'bank',
           verdict: ok ? 'right' : 'wrong', res: { m: T(ok, 'choice') }, ans: filled[i] || '', shown: bank, ms, p: +pRight(w, 'gap', new Date()).toFixed(3) });
       });
       if (parts.tw) {
         const v = out.typed, ok = v === parts.tw, before = rec(parts.tw);
         const near = !ok && v && byWord[v] && overlaps(byWord[v], byWord[parts.tw]);
         out.typedMark = ok ? 'right' : near ? 'unchecked' : 'wrong';
-        log({ k: 'ans', w: parts.tw, type: 'typedGap', part: 'r', reason: before.stage === 'none' && !before.started ? 'findout' : null, sid: null, rid: item.id, step: 'typed',
+        log({ k: 'ans', w: parts.tw, forecast: task.typed, type: 'typedGap', part: 'r', reason: before.stage === 'none' && !before.started ? 'findout' : null, sid: null, rid: item.id, step: 'typed',
           verdict: out.typedMark, res: ok ? { r: T(true), s: T(true), m: T(true, 'implied') } : near ? {} : { r: T(false) }, ans: v, ms, hint: !!hintTask.hint, p: +pRight(parts.tw, 'typedGap', new Date()).toFixed(3) });
       }
-      parts.qs.forEach((q, qi) => { const e = log({ k: 'read', rid: q.id, kind: 'p', src: q.src, step: qi ? 'more' : null, ok: chosen[qi] === q.a, ans: chosen[qi] == null ? '' : q.o[chosen[qi]], ms, idk: chosen[qi] == null, en: !!task.en }); if (!e.ok) out.refs.push(e); });
+      parts.qs.forEach((q, qi) => { const e = log({ k: 'read', forecast: task.questions[qi], rid: q.id, kind: 'p', src: q.src, step: qi ? 'more' : null, ok: chosen[qi] === q.a, ans: chosen[qi] == null ? '' : q.o[chosen[qi]], ms, idk: chosen[qi] == null, en: !!task.en }); if (!e.ok) out.refs.push(e); });
       task.done = true; st.counter += ws.length + (parts.tw ? 1 : 0) + parts.qs.length; st.sinceReading = 0;
       planFollow(item, true); save();
       hist.push({ task, out }); if (hist.length > 30) hist.shift();
@@ -2423,6 +2766,7 @@
     // "which line comes next?" was dropped on 21 October: from a few lines of a film the next one is guesswork (your notes)
     mode = mode || 'mean';
     const task = current = { word: null, type: 'reading', item, film: mode, step: 'film-' + mode, started: Date.now(), done: false };
+    anticipate(task);
     follow = [];
     // who says each line (A, B, ...), as a model judged it: subtitles do not say
     const sp = i => item.sp && item.sp[i];
@@ -2457,6 +2801,7 @@
     if (item.k === 'n') return showFilm(item);
     if (item.k === 'p' && !inFollow) return showPassage(item);
     const task = current = { word: null, type: 'reading', item, step: inFollow ? 'more' : null, started: Date.now(), done: false };
+    anticipate(task);
     if (!inFollow) planFollow(item);
     const done = (ok, ans) => finishReading(task, { ok, ans });
     idkNow = () => finishReading(task, { ok: false, idk: true, ans: '' });
@@ -2508,7 +2853,7 @@
     task.done = true;
     const item = task.item;
     st.counter++; st.sinceReading = 0;
-    out.refs = (out.refs || []).concat([log({ k: 'read', rid: item.id, kind: item.k, src: item.src, step: task.step || null, ok: !!out.ok, ans: out.ans, ms: Date.now() - task.started, idk: !!out.idk, en: !!task.en })]);
+    out.refs = (out.refs || []).concat([log({ k: 'read', forecast: task.forecast, rid: item.id, kind: item.k, src: item.src, step: task.step || null, ok: !!out.ok, ans: out.ans, ms: Date.now() - task.started, idk: !!out.idk, en: !!task.en })]);
     if (task.film === 'mean') {       // then the last line once more, with one word of it to type (the one most worth learning)
       const toks = item.o[item.a], rank = w => (byWord[w].lv === D.level ? 0 : byWord[w].lv >= 3 ? 1 : 2) + (['easy', 'drop', 'known'].includes(status(w)) ? 5 : 0);
       const cand = toks.map((w, i) => ({ w, i })).filter(x => isZh(x.w) && byWord[x.w] && toks.indexOf(x.w) === toks.lastIndexOf(x.w)).sort((a, b) => rank(a.w) - rank(b.w));
@@ -2648,9 +2993,10 @@
       el('button', { class: 'plain', text: 'Close', onclick: () => { $('menu').hidden = true; } }),
       el('div', { class: 'vocabbar' },
         hsk ? el('button', { class: 'vlink', text: 'Back to practice', onclick: backFromVocab }) : hskLink(),
+        el('button', { class: 'vlink', text: 'Models', onclick: () => { $('menu').hidden = true; showModels(); } }),
         el('button', { class: 'vlink', text: 'Chinese lesson vocab', onclick: () => { $('menu').hidden = true; showLessonVocab(); } }),
         el('button', { class: 'vlink', text: 'Chinese lesson vocab test', onclick: () => { $('menu').hidden = true; showVocab(true); } })),
-      qw ? el('button', { class: 'plain', text: "I don't want to learn " + (current.hsk && hsk.reverse && !current.done ? 'this word' : qw), onclick: () => {
+      qw ? el('button', { class: 'plain', text: "I don't want to learn " + (current.hsk && (hsk.reverse || hsk.listening) && !current.done ? 'this word' : qw), onclick: () => {
         $('menu').hidden = true;
         log({ k: 'mark', w: qw, v: 'nowant', src: 'menu' });
         const asked = current && !current.done && current.word === qw;
@@ -2727,6 +3073,7 @@
     else advance();
   }
   window.__app = { state: () => st, picture: () => K, status, rebuild, advance, sync, events: () => events,
+    modelClock: () => ({ at: hsk?.model?.at, opened: openedAt, dev: st.dev }),
     ping: () => log({ k: 'ping' }).id,      // for testing: an event that changes nothing
     pace, devices: () => devices, mark, imports: () => applyImports(),
     // for testing: exam reading items on or off; put one on screen
@@ -2736,7 +3083,7 @@
     // for testing: put one particular question on screen
     show: o => { current = { word: o.word, type: o.type, part: TASK[o.type].part, reason: null, extra: false, check: false, sent: S[o.sid], sense: -1, started: Date.now(), done: false }; showTask(current); },
     current: () => current && { rid: current.item ? current.item.id : null, step: current.step || null, span: current.span || null, ws: current.ws || (current.parts ? current.parts.ws : null),
-      film: current.film || null, fa: current.film ? current.item.a : null, multi: !!current.multi, tw: current.parts ? current.parts.tw : null, qa: current.parts ? current.parts.qs.map(q => [q.id, q.a]) : null, word: current.word, type: current.type, part: current.part, reason: current.reason, sid: current.sent ? current.sent.id : null, done: current.done },
+      film: current.film || null, fa: current.film ? current.item.a : null, multi: !!current.multi, tw: current.parts ? current.parts.tw : null, qa: current.parts ? current.parts.qs.map(q => [q.id, q.a]) : null, forecast: current.forecast, word: current.word, type: current.type, part: current.part, reason: current.reason, sid: current.sent ? current.sent.id : null, done: current.done },
     // for testing: move everything recorded n days into the past
     shiftDays: async n => { events.forEach(e => { e.t = new Date(new Date(e.t) - n * 86400000).toISOString(); }); await dbPut(events); st.retry = []; st.recent = []; save(); } };
   window.__app.ready = init().then(() => { window.__counterAtLoad = st.counter; window.__app.started = true; });
