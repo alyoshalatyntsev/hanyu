@@ -1,7 +1,7 @@
 (function () {
   'use strict';
   const D = window.DATA, F = window.FSRS;
-  const RELEASE = 46;         // shown in the menu; goes up with the cache name in sw.js
+  const RELEASE = 47;         // shown in the menu; goes up with the cache name in sw.js
   const SENT_REST = 20 * 3600000;      // a sentence is not shown again within this time
   const TARGET_R = 0.85;      // aim to remember about 85% at the moment of review
   const DUE_THRESHOLD = 15;   // nothing new while this many parts are below target
@@ -10,7 +10,8 @@
   const KEY = 'hanyu-v2';
   const fsrs = F.fsrs(F.generatorParameters({ request_retention: TARGET_R, enable_fuzz: false, enable_short_term: false }));
   const TASKNAME = { gap: 'gap with choices', read: 'pinyin and meaning', retype: 'read, hide, retype', tiles: 'tiles', tilesType: 'typed tiles', typedGap: 'typed gap',
-    meaningToWord: 'type the word', typeBack: 'type back', vocabMean: 'vocab test: write the English', vocabWord: 'vocab test: write the word' };
+    meaningToWord: 'type the word', typeBack: 'type back', vocabMean: 'vocab test: write the English', vocabWord: 'vocab test: write the word',
+    vocabChoice: 'vocab test: choose the English' };
   const PARTS = { m: 'meaning', s: 'syllables', t: 'tones', r: 'recall', u: 'use' };
 
   const words = D.words, S = D.sentences, byWord = {};
@@ -100,6 +101,7 @@
     gap: { part: 'm', g: 0.25, d: -1.0 }, read: { part: 'm', g: 0.25, d: -1.0 },
     retype: { part: 'u', g: 0, d: -1.0 }, tiles: { part: 'u', g: 0, d: -0.3 },
     vocabMean: { part: 'm', g: 0, d: -0.3 }, vocabWord: { part: 'r', g: 0, d: 0.6 },      // the vocab test: Chinese to English, English to Chinese
+    vocabChoice: { part: 'm', g: 0.10, d: -1.0 },
     tilesType: { part: 'r', g: 0, d: 0.0 }, typedGap: { part: 'r', g: 0, d: 0.4 }, meaningToWord: { part: 'r', g: 0, d: 0.6 }, typeBack: { part: 'r', g: 0, d: 1.0 },
   };
   const blank = () => ({ w: {}, sent: {}, retired: {}, sorted: {}, imported: {}, nAns: 0, ms: {}, read: {},
@@ -198,7 +200,7 @@
     // questions apart (once, if you typed it right before it was ever taught). It is "known" when typed right on a
     // second day. Missing its recall puts it back in play.
     r.started = true; r.lastAns = +time; r.lastN = K.nAns; r.lastOk = ev.verdict === 'right';
-    if (ev.type === 'vocabMean' || ev.type === 'vocabWord') {
+    if (ev.type === 'vocabMean' || ev.type === 'vocabWord' || ev.type === 'vocabChoice') {
       r.vt = answeredAt;
       if (lessonWords.has(ev.w)) r.lessonQuizMiss = gradedLesson && Object.values(res).some(o => o.ok === false);
     }
@@ -250,11 +252,13 @@
     okayRefs = new Map(events.filter(e => e.k === 'okay' && !undone.has(e.id)).map(e => [e.ref, e]));     // answers you said were basically right
     events.forEach(e => { if (!undone.has(e.id)) apply(e); });
     if (idle === 'lessons') refreshLessonScores();
+    if (idle === 'hsk') refreshHskScores();
   }
   function log(ev) {
     ev.t = new Date().toISOString(); ev.id = st.dev + '-' + (++st.seq); ev.dev = st.dev; ev.tz = new Date().getTimezoneOffset();
     events.push(ev); apply(ev); save();
     if (idle === 'lessons' && ev.k === 'mark') refreshLessonScores();
+    if (idle === 'hsk' && ev.k === 'mark') refreshHskScores(hsk.rows.values(), ev.w);
     persist([ev]); syncSoon();
     return ev;
   }
@@ -685,7 +689,7 @@
       drop: 'will not be shown', undrop: 'will be shown again', clear: 'mark removed' }[v];
     toast(w + ': ' + label + (byWord[w] ? '' : ' (not in the word lists, so it is only noted)'),
       ['easy', 'unknown'].includes(v) ? () => { log({ k: 'undo', ref: made.id }); rebuild(); } : null);
-    if (during && (v === 'easy' || v === 'drop')) advance();
+    if (during && (v === 'easy' || v === 'drop')) current.hsk ? nextHskWord() : advance();
   }
   function unmark(w) {       // take back the last "trivially easy" / "don't know" on a word; what was known before returns
     const r = K.w[w];
@@ -753,53 +757,91 @@
 
   // ---------- views ----------
   const main = $('main');
+  const filePage = location.protocol === 'file:';
+  const homeUrl = new URL(filePage ? 'index.html' : './', document.baseURI);
+  const hskUrl = new URL(filePage ? 'vocab/index.html' : 'vocab/', homeUrl);
+  homeUrl.search = hskUrl.search = location.search;
+  const atHsk = () => location.pathname === hskUrl.pathname || location.pathname === hskUrl.pathname + 'index.html';
   let onEnter = null, onDigit = null;
   let vocabBack = null, leavingVocab = false;
+  let hsk = null;
   document.addEventListener('keydown', e => {
     if (e.isComposing || e.keyCode === 229) return;
+    if (hsk && e.key === 'Escape' && e.target.type === 'search' && e.target.value) return;
     if (e.key === 'Escape' && vocabBack) { e.preventDefault(); return backFromVocab(); }
     if (!$('menu').hidden) return;
+    if (hsk && (e.repeat || e.altKey || e.ctrlKey || e.metaKey || !$('wordmenu').hidden)) return;
+    if (hsk && e.key === 'Enter' && e.target.tagName === 'BUTTON') return;
     if (e.key === 'Enter' && onEnter) { e.preventDefault(); onEnter(); }
-    else if (onDigit && /^[1-4]$/.test(e.key) && document.activeElement.tagName !== 'INPUT') onDigit(+e.key - 1);
+    else if (onDigit && (hsk ? /^[0-9]$/ : /^[1-4]$/).test(e.key) && document.activeElement.tagName !== 'INPUT') {
+      e.preventDefault();
+      onDigit(e.key === '0' ? 9 : +e.key - 1);
+    }
   });
   function screen(statusText, ...kids) {
+    exitHsk();
     vocabBack = null; leavingVocab = false;
     if (history.state?.hanyuVocab) history.replaceState(null, '');
     renderScreen(statusText, kids);
   }
   function renderScreen(statusText, kids) {
     onEnter = onDigit = null;
-    $('status').textContent = statusText || '';
+    $('status').replaceChildren(statusText || '');
     $('backBtn').hidden = !vocabBack && (viewing < 0 ? backTop() : viewing - 1) < 0;
     main.replaceChildren(...kids.flat().filter(Boolean));
     window.scrollTo(0, 0);
   }
+  function rememberPractice() {
+    const task = viewing >= 0 ? resume : current;
+    vocabBack = () => restorePractice(task && !task.done ? task : null);
+  }
   function vocabScreen(statusText, ...kids) {
+    exitHsk();
     if (!vocabBack) {
-      const task = viewing >= 0 ? resume : current;
-      vocabBack = () => restorePractice(task && !task.done ? task : null);
+      rememberPractice();
       history.pushState({ hanyuVocab: true }, '');
     }
     current = null; idle = null;
     renderScreen(statusText, kids);
   }
   function backFromVocab() {
-    if (leavingVocab || !history.state?.hanyuVocab) return;
+    if (leavingVocab) return;
+    if (!history.state?.hanyuVocab) return location.assign(homeUrl);
     leavingVocab = true;
     history.back();
   }
   window.addEventListener('popstate', () => {
+    if (atHsk()) return openHsk();
     if (!vocabBack) {
       if (history.state?.hanyuVocab) history.replaceState(null, '');
       return;
     }
     if (history.state?.hanyuVocab) return;
     const back = vocabBack;
+    exitHsk();
     vocabBack = null; leavingVocab = false; idle = null;
     viewing = -1; resume = null;
     $('menu').hidden = $('wordmenu').hidden = true;
     back();
   });
+  function hskLink() {
+    return el('a', { class: 'vlink', text: 'HSK vocab', href: hskUrl, onclick: e => {
+      if (filePage || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      if (vocabBack) history.replaceState({ hanyuVocab: true }, '', hskUrl);
+      else history.pushState({ hanyuVocab: true }, '', hskUrl);
+      openHsk();
+    } });
+  }
+  function exitHsk() {
+    if (!hsk) return;
+    hsk.observer?.disconnect();
+    hsk = null;
+    document.body.classList.remove('hsk-page');
+    main.classList.remove('hsk-list', 'hsk-reverse');
+    document.title = '汉语';
+    if (atHsk() && !filePage) history.replaceState(history.state, '', homeUrl);
+  }
   function textInput(placeholder, latin) {
     const i = el('input', { type: 'text', placeholder: placeholder || '', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false' });
     if (latin) i.style.fontFamily = 'inherit'; else i.setAttribute('lang', 'zh-CN');
@@ -869,7 +911,7 @@
     el('div', { class: 'vocabbar practice-vocab' }, el('button', { class: 'vlink', text: 'Vocab test', onclick: () => showVocab() }),
       el('button', { class: 'vlink', text: 'Chinese lesson vocab test', onclick: () => showVocab(true) }),
       el('button', { class: 'vlink addbtn', text: '+ word to learn', onclick: () => showAddWord() }),
-      el('button', { class: 'vlink', text: 'Chinese lesson vocab', onclick: showLessonVocab }))];
+      el('button', { class: 'vlink', text: 'Chinese lesson vocab', onclick: showLessonVocab }), hskLink())];
 
   let sortTouched = false;
   function showSort(batch) {
@@ -985,6 +1027,20 @@
     const b = el('button', { class: 'hint vhint', text: 'hint', onclick: () => { r.hint = true; b.replaceWith(el('span', { class: 'vhinted' }, 'pinyin starts with ', el('b', { text: first.toLowerCase() }))); } });
     return b;
   }
+  // The batch test and the single-word test use the same event format and memory cards.
+  function recordVocabAnswer(r, ms) {
+    const w = r.w, type = r.type || (r.dir === 'zh' ? 'vocabMean' : 'vocabWord');
+    const before = rec(w), first = before.stage === 'none' && !before.started;
+    const ok = r.mark === 'right' || r.mark === 'hard', unsure = r.mark === 'unsure';
+    const res = unsure ? {} : ok ? RIGHT_RES[type]() : { [TASK[type].part]: T(false, type === 'vocabChoice' ? 'choice' : 'typed') };
+    return log({ k: 'ans', w, type, part: unsure ? undefined : TASK[type].part, reason: first ? 'findout' : null,
+      sid: null, verdict: unsure ? 'unchecked' : ok ? 'right' : 'wrong', res, ans: r.ans,
+      shown: r.shown ?? (r.dir === 'zh' ? w : (r.lesson?.en || byWord[w].short)), picked: r.picked,
+      hint: !!r.hint, hintLetters: r.hintLetters, auto: r.auto, fixed: r.mark !== r.auto && !(r.mark === 'hard' && r.auto === 'right'),
+      hard: r.mark === 'hard', idk: r.auto === 'idk' && !ok, ms, prior: !before.intro && first && !r.hint,
+      p: +pRight(w, type, new Date()).toFixed(3), vt: true });
+  }
+
   function showVocab(lessonOnly = false) {
     const rows = lessonOnly ? rankedLessonWords(new Date()).filter(row => row.availability === 'ready').slice(0, VOCAB_N)
       : vocabWords().map(w => ({ w }));
@@ -1035,14 +1091,9 @@
       const ms = Math.round((Date.now() - started) / rows.length);
       let right = 0, not = 0;
       rows.forEach(r => {
-        if (r.mark === 'unsure') return log({ k: 'ans', w: r.w, type: r.dir === 'zh' ? 'vocabMean' : 'vocabWord', verdict: 'unchecked', res: {}, ans: r.ans, auto: r.auto, ms, vt: true });
-        const ok = r.mark === 'right' || r.mark === 'hard', before = rec(r.w);
-        const res = r.dir === 'zh' ? { m: T(ok) } : ok ? { r: T(true), s: T(true), m: T(true, 'implied') } : { r: T(false) };
-        if (ok) right++; else not++;
-        const t = r.dir === 'zh' ? 'vocabMean' : 'vocabWord';
-        log({ k: 'ans', w: r.w, type: t, part: TASK[t].part, reason: before.stage === 'none' && !before.started ? 'findout' : null, sid: null, verdict: ok ? 'right' : 'wrong', res,
-          ans: r.ans, shown: r.dir === 'zh' ? r.w : (r.lesson?.en || byWord[r.w].short), hint: !!r.hint, auto: r.auto, fixed: r.mark !== r.auto && !(r.mark === 'hard' && r.auto === 'right'), hard: r.mark === 'hard', idk: r.auto === 'idk' && !ok, ms,
-          prior: !before.intro && before.stage === 'none' && !before.started && !r.hint, p: +pRight(r.w, t, new Date()).toFixed(3), vt: true });
+        const ev = recordVocabAnswer(r, ms);
+        if (ev.verdict === 'right') right++;
+        if (ev.verdict === 'wrong') not++;
       });
       st.counter += rows.length; save();
       toast('Vocab test saved: ' + right + ' right, ' + not + ' not.');
@@ -1056,6 +1107,301 @@
     vocabScreen(title, el('div', { class: 'prompt', text: 'Write the English for the Chinese, and the Chinese for the English. Tick "don\'t know" rather than guess.' }),
       table, ok, el('button', { class: 'vlink', text: 'Back to practice', onclick: backFromVocab }));
     onEnter = null;
+  }
+
+  // ---------- all HSK levels in SUBTLEX-CH whole-word frequency order ----------
+  function openHsk() {
+    if (!vocabBack) rememberPractice();
+    $('menu').hidden = $('wordmenu').hidden = true;
+    document.title = 'HSK vocab · 汉语';
+    document.body.classList.add('hsk-page');
+    const list = words.filter(x => !x.extra && x.lv <= (D.dataLevel || 6));
+    // Older cached downloads have only the frequency order within each level.
+    list.sort((a, b) => (b.usage || 0) - (a.usage || 0) || a.lv - b.lv || a.i - b.i);
+    hsk = { list, reverse: !!st.hskReverse, query: '', expanded: new Set() };
+    showHskList();
+  }
+
+  function hskHeader(test, find) {
+    const flip = () => {
+      hsk.reverse = st.hskReverse = !hsk.reverse;
+      save();
+      if (!test) return showHskList(hskTopRow());
+      if (current.done) nextHskWord();
+      else showHskTest(current.index);
+    };
+    return el('div', { class: 'hsk-header' },
+      el('h1', { text: 'HSK vocab' }),
+      el('button', { class: 'plain hsk-mode', text: test ? 'View' : 'Test',
+        onclick: () => test ? showHskList(current.index) : showHskTest() }), find,
+      test ? el('span', { class: 'muted small hsk-position', text: (current.index + 1) + ' / ' + hsk.list.length }) : null,
+      el('button', { class: 'plain hsk-dir', text: hsk.reverse ? 'EN → 中文' : '中文 → EN',
+        title: 'Reverse translation direction', onclick: flip }));
+  }
+
+  function hskTopRow() {
+    const top = Math.max(document.querySelector('header').getBoundingClientRect().bottom,
+      main.querySelector('.hsk-columns').getBoundingClientRect().bottom);
+    const row = document.elementFromPoint(innerWidth / 2, top + 8)?.closest('.hsk-row');
+    return row ? +row.dataset.index : null;
+  }
+
+  function refreshHskScores(rows = hsk.rows.values(), changed) {
+    const part = hsk.reverse ? 'r' : 'm', now = new Date();
+    for (const row of rows) {
+      const w = row.dataset.word, r = K.w[w], card = r?.parts[part];
+      if (changed && !w.includes(changed)) continue;
+      const score = partR(w, part, now), value = Math.round(score * 100) + '%';
+      const label = row.querySelector('.hsk-score');
+      const detail = !card ? 'estimate' : card.src === 'said' ? 'marked easy'
+        : card.src === 'implied' ? 'implied by recall' : card.right + ' right, ' + card.wrong + ' wrong';
+      label.textContent = (card ? '' : '≈') + value;
+      label.title = PARTS[part] + ' ' + value + ' · ' + detail + (hskAllowed(w) ? '' : ' · excluded from tests');
+      row.style.setProperty('--score', score * 100 + '%');
+      row.classList.toggle('estimated', !card && r?.mark !== 'unknown');
+      // Whole words and their component characters can have independent practice records.
+      // Only override the word's ink when Hanyu has evidence for the character itself.
+      if (w.length > 1) row.querySelector('.hsk-hanzi').replaceChildren(...[...w].map(ch => {
+        const record = K.w[ch];
+        if (!record?.parts[part] && record?.mark !== 'unknown') return ch;
+        const pct = Math.round(100 * partR(ch, part, now)) + '%';
+        return el('span', { class: 'hsk-char', text: ch, style: '--score:' + pct,
+          title: ch + ' · ' + PARTS[part] + ' ' + pct });
+      }));
+    }
+  }
+
+  function hskExamples(word) {
+    const examples = sentsOf(word.w).map(([id]) => S[id]).filter(Boolean);
+    const cell = el('div', { class: 'hsk-examples' });
+    if (!examples.length) return cell;
+    const draw = () => {
+      const open = hsk.expanded.has(word.w);
+      const lines = examples.slice(0, open ? examples.length : 1).map(s => {
+        const zh = el('div', { class: 'zh', lang: 'zh-CN' },
+          s.t.map(t => t.w === word.w ? el('b', { text: t.w }) : t.w));
+        const en = el('div', { text: s.en });
+        const source = s.src === 'gw' ? 'AllSet Learning Chinese Grammar Wiki'
+          : s.src === 'ted' ? 'TED · OPUS TED2020 · CC BY-NC-ND' : 'Tatoeba #' + s.id + ' · ' + s.by + ' · CC BY 2.0 FR';
+        const url = s.src === 'gw' ? D.grammar?.[s.g?.[0]?.[0]]?.u || 'https://resources.allsetlearning.com/chinese/grammar/'
+          : s.src === 'ted' ? 'https://opus.nlpl.eu/TED2020/' : 'https://tatoeba.org/en/sentences/show/' + s.id;
+        return el('div', { class: 'hsk-example', title: source }, hsk.reverse ? [en, zh] : [zh, en],
+          open ? el('a', { href: url, target: '_blank', rel: 'noopener', text: source }) : null);
+      });
+      const more = el('button', { class: 'hsk-more', 'aria-expanded': String(open),
+        text: open ? '−' : examples.length === 1 ? '…' : '+' + (examples.length - 1),
+        'aria-label': (open ? 'Collapse examples for ' : 'Show all examples and sources for ') + word.w,
+        onclick: () => {
+          if (open) hsk.expanded.delete(word.w);
+          else hsk.expanded.add(word.w);
+          draw();
+          cell.lastChild.focus({ preventScroll: true });
+        } });
+      cell.classList.toggle('open', open);
+      cell.replaceChildren(el('div', null, lines), more);
+    };
+    draw();
+    return cell;
+  }
+
+  function hskRow(index) {
+    const word = hsk.list[index], w = word.w;
+    const hanzi = wordEl('button', w, null, { class: 'hsk-hanzi', lang: 'zh-CN', text: w }, e => {
+      const box = e.currentTarget.getBoundingClientRect();
+      wordMenu(w, null, box.left, box.bottom);
+    });
+    const zh = el('div', { class: 'hsk-zh' }, hanzi, ' ', el('span', { class: 'hsk-pinyin', text: readings(w) }));
+    const en = el('div', { class: 'hsk-en', text: word.def });
+    const rank = el('button', { class: 'hsk-rank', text: index + 1, title: 'HSK ' + word.lv + ' · Test from here',
+      'aria-label': 'Test from ' + w, onclick: () => showHskTest(index) });
+    const row = el('li', { class: 'hsk-row', 'data-word': w, 'data-index': index },
+      rank, el('div', { class: 'hsk-terms' }, hsk.reverse ? [en, zh] : [zh, en]),
+      hskExamples(word), el('span', { class: 'hsk-score' }));
+    hsk.rows.set(w, row);
+    return row;
+  }
+
+  function showHskList(anchor) {
+    if (anchor != null && !hsk.matches?.includes(anchor)) hsk.query = '';
+    current = null; idle = 'hsk';
+    main.classList.add('hsk-list');
+    main.classList.toggle('hsk-reverse', hsk.reverse);
+    const search = el('input', { type: 'search', placeholder: '汉字, pinyin, English or #', 'aria-label': 'Find vocabulary',
+      autocomplete: 'off', value: hsk.query, oninput: () => { hsk.query = search.value; draw(); window.scrollTo(0, 0); } });
+    const count = el('span', { class: 'muted small', 'aria-live': 'polite' });
+    const table = el('ol', { class: 'hsk-words' });
+    const more = el('button', { class: 'vlink', text: 'Show more', onclick: () => append() });
+    const zh = el('span', { class: 'hsk-zh', text: '中文' }), en = el('span', { class: 'hsk-en', text: 'English' });
+    const header = hskHeader(false, el('div', { class: 'hsk-find' }, search, count));
+    const columns = el('div', { class: 'hsk-columns' }, el('span', { title: 'Frequency rank', text: '#' }),
+      hsk.reverse ? [en, zh] : [zh, en], el('span', { class: 'hsk-example-label', text: 'Examples' }),
+      el('span', { text: hsk.reverse ? 'Recall' : 'Meaning' }));
+    const empty = el('p', { class: 'muted small', text: 'No matching words.' });
+    let cursor = 0;
+    // Keep a long scrollable list without building thousands of offscreen examples at startup.
+    const append = (through = -1) => {
+      const end = Math.min(hsk.matches.length, Math.max(cursor, through) + 80);
+      const rows = hsk.matches.slice(cursor, end).map(hskRow);
+      cursor = end;
+      table.append(...rows);
+      refreshHskScores(rows);
+      more.hidden = cursor >= hsk.matches.length;
+    };
+    const draw = index => {
+      const q = hsk.query.trim().toLowerCase(), py = letters(q), rank = /^#?([0-9]+)$/.exec(q);
+      hsk.matches = [];
+      hsk.list.forEach((word, i) => {
+        if (rank ? i + 1 === +rank[1] : !q || word.w.includes(q) || word.def.toLowerCase().includes(q) ||
+            (py && word.p.some(p => letters(p).includes(py)))) hsk.matches.push(i);
+      });
+      cursor = 0;
+      hsk.rows = new Map();
+      table.replaceChildren();
+      count.textContent = hsk.matches.length.toLocaleString('en') + (hsk.matches.length === 1 ? ' word' : ' words');
+      empty.hidden = hsk.matches.length > 0;
+      header.querySelector('.hsk-mode').disabled = !empty.hidden;
+      append(hsk.matches.indexOf(index));
+    };
+    renderScreen(header, [columns, table, more, empty]);
+    draw(anchor);
+    if (anchor > 0) hsk.rows.get(hsk.list[anchor].w)?.scrollIntoView({ block: 'start' });
+    hsk.observer?.disconnect();
+    hsk.observer = new IntersectionObserver(items => {
+      if (items[0].isIntersecting && more.isConnected && !more.hidden) append();
+    }, { rootMargin: '900px' });
+    hsk.observer.observe(more);
+  }
+
+  function hskEnglish(word) {
+    // Use whole listed senses, including an alternate reading when short enough.
+    const def = word.def.replaceAll(word.w, '…');
+    if (def.length <= 60) return def;
+    const items = def.split(/; | \| /);
+    let text = items.shift();
+    for (const item of items) {
+      if (text.length + 2 + item.length > 55) break;
+      text += '; ' + item;
+    }
+    return text;
+  }
+
+  const hskAllowed = w => !K.w[w]?.drop && !(K.w[w]?.want < 0);
+  function hskOptions(word) {
+    const choices = [word], used = new Set([hskEnglish(word).toLowerCase()]);
+    const pool = shuffle(hsk.list.filter(x => x !== word && hskAllowed(x.w)));
+    // Prefer alternatives of similar level and part of speech. Avoid shared senses,
+    // including very short glosses that the app's stem matching ignores.
+    const senses = new Set(word.items.map(s => s.trim().toLowerCase()));
+    const add = matches => {
+      for (const x of pool) {
+        if (choices.length === 10) break;
+        if (!matches(x) || overlaps(x, word) || x.items.some(s => senses.has(s.trim().toLowerCase()))) continue;
+        const en = hskEnglish(x).toLowerCase();
+        if (used.has(en)) continue;
+        used.add(en);
+        choices.push(x);
+      }
+    };
+    add(x => x.pos === word.pos && Math.abs(x.lv - word.lv) <= 1);
+    add(x => Math.abs(x.lv - word.lv) <= 1);
+    add(() => true);
+    return shuffle(choices);
+  }
+
+  function hskHint(task, input) {
+    // One accented letter per press, with syllable separators attached to the next letter.
+    const chunks = byWord[task.word].p[0].normalize('NFC').match(/[^\p{L}]*\p{L}\p{M}*/gu) || [];
+    const output = el('span', { class: 'pinyin', 'aria-live': 'polite' });
+    const button = el('button', { class: 'hint', text: 'Hint', title: 'Reveal one more pinyin letter', onclick: () => {
+      task.hint = true;
+      output.textContent += chunks[task.hintLetters++];
+      button.disabled = task.hintLetters === chunks.length;
+      input.focus();
+    } });
+    return chunks.length ? el('div', { class: 'hsk-hint' }, output, button) : null;
+  }
+
+  function nextHskWord() {
+    st.hskNext = hsk.list[(current.index + 1) % hsk.list.length].w;
+    save();
+    if (window.__reloadWanted) return location.reload();
+    showHskTest((current.index + 1) % hsk.list.length);
+  }
+
+  function showHskTest(index) {
+    const list = hsk.list;
+    if (index == null) index = hsk.query.trim() ? hsk.matches[0] : Math.max(0, list.findIndex(x => x.w === st.hskNext));
+    const start = index;
+    while (!hskAllowed(list[index].w)) {
+      index = (index + 1) % list.length;
+      if (index === start) {
+        showHskList();
+        return toast('All words are excluded from tests.');
+      }
+    }
+    hsk.observer?.disconnect();
+    hsk.rows.clear();
+    idle = null;
+    main.classList.remove('hsk-list', 'hsk-reverse');
+    const word = list[index], reverse = hsk.reverse;
+    if (st.hskNext !== word.w) { st.hskNext = word.w; save(); }
+    const type = reverse ? 'vocabWord' : 'vocabChoice';
+    const task = current = { hsk: true, index, word: word.w, type, part: TASK[type].part,
+      started: Date.now(), done: false, hintLetters: 0 };
+    const opts = reverse ? null : hskOptions(word);
+    const submit = (ans, result, picked) => {
+      if (task.done || current !== task || leavingVocab) return;
+      task.done = true;
+      st.hskNext = list[(index + 1) % list.length].w;
+      st.counter++;
+      const ev = recordVocabAnswer({ w: word.w, type, ans, mark: result, auto: result, picked,
+        hint: task.hint, hintLetters: task.hintLetters, shown: reverse ? hskEnglish(word) : opts.map(x => x.w) },
+        Date.now() - task.started);
+      showHskResult(ev);
+    };
+    idkNow = () => submit('', 'idk');
+    const controls = el('div', { class: 'under hsk-controls' },
+      el('button', { text: 'Skip', title: 'Next word without grading', onclick: nextHskWord }),
+      el('button', { class: 'idk', text: "✗ I don't know", onclick: idkNow }),
+      el('button', { class: 'know', text: 'Trivially easy', onclick: () => mark(word.w, 'easy') }));
+    const header = hskHeader(true);
+    if (reverse) {
+      const input = textInput('汉字');
+      input.setAttribute('aria-label', 'Chinese translation');
+      input.enterKeyHint = 'done';
+      const check = () => {
+        const answer = input.value.trim(), result = markChinese(answer, word.w);
+        if (!result) return input.focus();
+        submit(answer, result);
+      };
+      renderScreen(header, [el('div', { class: 'en hsk-question', text: hskEnglish(word) }),
+        input, hskHint(task, input), el('button', { class: 'primary', text: 'Check', onclick: check }), controls]);
+      onEnter = check;
+      input.focus();
+    } else {
+      const choose = i => {
+        if (opts[i]) submit(hskEnglish(opts[i]), opts[i] === word ? 'right' : 'wrong', opts[i].w);
+      };
+      const buttons = opts.map((x, i) => el('button', { class: 'choice', onclick: () => choose(i) },
+        el('span', { class: 'hsk-digit', text: (i + 1) % 10 }), el('span', { text: hskEnglish(x) })));
+      renderScreen(header, [bigWord(word.w, true), el('div', { class: 'choices hsk-choices' }, buttons), controls]);
+      onDigit = choose;
+    }
+  }
+
+  function showHskResult(ev) {
+    const word = byWord[ev.w], right = ev.verdict === 'right', unsure = ev.verdict === 'unchecked';
+    const label = ev.idk ? 'Here it is' : unsure ? 'Not checked' : right ? 'Right' : 'Wrong';
+    const feedback = feedbackBits(() => ({ w: word.w, type: ev.type, ans: ev.ans }));
+    const next = () => { feedback.flush(); nextHskWord(); };
+    renderScreen(hskHeader(true), [
+      el('div', { class: 'verdict ' + ev.verdict, role: 'status' }, label,
+        !right && ev.ans ? el('div', { class: 'vline', text: (ev.picked ? 'You chose “' : 'You typed “') + ev.ans + '”' }) : null),
+      wordCard(word.w, right ? 'right' : unsure ? 'unchecked' : 'missed', ev, true),
+      word.s.length ? hskExamples(word) : null,
+      el('button', { class: 'primary', text: 'Next', onclick: next }),
+      careBar(word.w, null, feedback.flush, nextHskWord), feedback.parts]);
+    onEnter = () => { if (document.activeElement.tagName === 'INPUT') feedback.flush(); else next(); };
   }
 
   const LESSON_DAY = 86400000;
@@ -1295,7 +1641,7 @@
       ctx === 'missed' && r.mark !== 'unknown' ? (() => { const b = el('button', { class: 'dont', text: "✗ I didn't know this at all", onclick: () => { mark(w, 'unknown'); b.disabled = true; b.textContent = 'Noted'; } }); return b; })() : null].filter(Boolean);
     return kids.length ? el('div', { class: 'under ' + (kids.length === 2 ? 'two' : 'one') }, kids) : null;
   }
-  function wordCard(w, ctx, ansEv) {
+  function wordCard(w, ctx, ansEv, official = false) {
     const word = byWord[w], r = K.w[w] || { parts: {} }, now = new Date();
     const one = p => {
       const part = r.parts[p], v = retr(part, now);
@@ -1309,7 +1655,7 @@
     };
     return [el('div', { class: 'wordcard' },
       wordEl('span', w, null, { class: 'h', text: w }), el('span', { class: 'pinyin', text: readings(w) }),
-      defView(word, 'def'),
+      official ? el('div', { class: 'def', text: word.def }) : defView(word, 'def'),
       el('div', { class: 'parts' }, Object.keys(PARTS).map(one))),
       ctx === 'missed' || ctx === 'unchecked' || ctx === 'wrong' ? missedOffers(w, r, ansEv, ctx) : null,
       ctx === 'right' ? rightOffers(w, r, ansEv) : null];
@@ -1318,7 +1664,7 @@
   // after a typed answer marked wrong or not checked: "Basically right" (counted as right; tap again to undo)
   const RIGHT_RES = { retype: () => ({ u: T(true) }), typeBack: () => ({ r: T(true), s: T(true) }), typedGap: () => ({ r: T(true), s: T(true) }),
     tilesType: () => ({ r: T(true), s: T(true) }), meaningToWord: () => ({ r: T(true), s: T(true) }), gap: () => ({ m: T(true, 'choice') }), tiles: () => ({ u: T(true) }),
-    vocabMean: () => ({ m: T(true) }), vocabWord: () => ({ r: T(true), s: T(true), m: T(true, 'implied') }) };
+    vocabMean: () => ({ m: T(true) }), vocabChoice: () => ({ m: T(true, 'choice') }), vocabWord: () => ({ r: T(true), s: T(true), m: T(true, 'implied') }) };
   // "I was right": for any answer the app marked wrong or could not check (your sentence was also good Chinese, your
   // order also works). The answers it covers are counted as right from then on; tap again to undo.
   function okayButton(evs) {
@@ -1334,12 +1680,12 @@
     return b;
   }
   // "I don't care": the word is not shown again (as "I don't want to learn" in the menu); a reading item is retired
-  function careBar(w, rid, before) {
+  function careBar(w, rid, before, next = goForward) {
     const b = el('button', { class: 'dont', text: "I don't care", onclick: () => {
       if (before) before();
       if (w && byWord[w]) { log({ k: 'mark', w, v: 'nowant', src: 'care' }); mark(w, 'drop', 'care'); }
       else if (rid) log({ k: 'flag', rid, flag: 'dont care', on: true });
-      goForward();
+      next();
     } });
     return el('div', { class: 'under one' }, b);
   }
@@ -2207,9 +2553,10 @@
     const panel = el('div', { class: 'panel' },
       el('button', { class: 'plain', text: 'Close', onclick: () => { $('menu').hidden = true; } }),
       el('div', { class: 'vocabbar' },
+        hsk ? el('button', { class: 'vlink', text: 'Back to practice', onclick: backFromVocab }) : hskLink(),
         el('button', { class: 'vlink', text: 'Chinese lesson vocab', onclick: () => { $('menu').hidden = true; showLessonVocab(); } }),
         el('button', { class: 'vlink', text: 'Chinese lesson vocab test', onclick: () => { $('menu').hidden = true; showVocab(true); } })),
-      qw ? el('button', { class: 'plain', text: "I don't want to learn " + qw, onclick: () => {
+      qw ? el('button', { class: 'plain', text: "I don't want to learn " + (current.hsk && hsk.reverse && !current.done ? 'this word' : qw), onclick: () => {
         $('menu').hidden = true;
         log({ k: 'mark', w: qw, v: 'nowant', src: 'menu' });
         const asked = current && !current.done && current.word === qw;
@@ -2241,7 +2588,7 @@
       } }) : null,
       // ("Reset all progress" was taken out on 21 October, at the learner's request.)
       el('h3', { text: 'Where the content comes from' }),
-      el('div', { class: 'small muted', text: 'Words, pinyin and definitions: official 2012 HSK lists as published at hskhsk.com (levels 1 to ' + (D.dataLevel || D.level) + '; level ' + D.level + ' is the one being worked through). Sentences: ' +
+      el('div', { class: 'small muted', text: 'Words, pinyin and definitions: official 2012 HSK lists as published at hskhsk.com (levels 1 to ' + (D.dataLevel || D.level) + '; level ' + D.level + ' is the one being worked through). HSK vocab uses SUBTLEX-CH word counts (Cai and Brysbaert, 2010). Sentences: ' +
         D.stats.sentences + ', most from Tatoeba, written by self-declared native Mandarin speakers and limited to these words (CC BY 2.0 FR), ' + (D.stats.fromGrammarWiki || 0) +
         ' from the examples of the AllSet Learning Chinese Grammar Wiki, which is also where the pattern notes come from. Reading items: HSK 4 exam papers, with English by a model. ' +
         'The English on tiles and under words is picked automatically and can be the wrong sense.' }));
@@ -2282,7 +2629,8 @@
       await Promise.race([sync(), new Promise(r => setTimeout(r, 8000))]);
     } else if (canSync()) setTimeout(sync, 1500);
     applyImports();
-    advance();
+    if (atHsk()) openHsk();
+    else advance();
   }
   window.__app = { state: () => st, picture: () => K, status, rebuild, advance, sync, events: () => events,
     ping: () => log({ k: 'ping' }).id,      // for testing: an event that changes nothing
