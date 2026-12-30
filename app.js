@@ -2,7 +2,7 @@
   'use strict';
   const D = window.DATA, F = window.FSRS, forecasts = window.HanyuForecast;
   const openedAt = Date.now();
-  const RELEASE = 54;         // shown in the menu; goes up with the cache name in sw.js
+  const RELEASE = 55;         // shown in the menu; goes up with the cache name in sw.js
   const SENT_REST = 20 * 3600000;      // a sentence is not shown again within this time
   const TARGET_R = 0.85;      // aim to remember about 85% at the moment of review
   const DUE_THRESHOLD = 15;   // nothing new while this many parts are below target
@@ -1252,7 +1252,8 @@
       const { weights, history, memories } = groups[d];
       index = Math.min(index ?? Infinity, history.length - 1);
       const row = history[index];
-      const marks = history.flatMap(x => x.marks);
+      const versionRows = row ? history.filter(h => h.f.version === row.f.version) : [];
+      const marks = versionRows.flatMap(x => x.marks);
       const n = [...memories.values()].reduce((s,m) => s+m.count,0);
       const table = el('table', null, el('thead', null, el('tr', null,
         ['Model', 'Predicted', 'Bits', 'Avg bits', 'Weight'].map(text => el('th', { text })))));
@@ -1261,7 +1262,7 @@
       const probs = f ? f.p.map(mean) : [];
       if (f) probs.push(probs.reduce((s,p,i) => s+f.weights[i]*p,0));
       for (const [i,name] of names.entries()) {
-        const average = marks.length ? history.reduce((s,h) => s+h.bits[i],0)/marks.length : null;
+        const average = marks.length ? versionRows.reduce((s,h) => s+h.bits[i],0)/marks.length : null;
         const values = [name, f ? pct(probs[i]) + '%' : '–', row ? row.bits[i].toFixed(2) : '–',
           average == null ? '–' : average.toFixed(3), weights[i] != null ? (100*weights[i]).toFixed(1) + '%' : ''];
         results.append(el('tr', null, values.map(text => el('td', { text }))));
@@ -1283,12 +1284,14 @@
       const timing = f ? ['Open ' + duration(f.sinceOpenMs), 'Session ' + duration(f.sessionMs),
         f.lagMs.length === 1 ? 'Same skill · ' + duration(f.lagMs[0]) : '',
         f.wordLagMs.length === 1 ? 'Any skill · ' + duration(f.wordLagMs[0]) : ''].filter(Boolean).join('   ·   ') : '';
-      body.replaceChildren(el('p', { text: n.toLocaleString('en') + ' training marks · ' + marks.length + ' scored · ' +
+      const revision = row && history.some(h => h.f.version === 1) ? 'Model v' + row.f.version + ' · ' : '';
+      body.replaceChildren(el('p', { text: n.toLocaleString('en') + ' training marks · ' + revision + marks.length + ' scored · ' +
         marks.filter(m => m === 'wrong').length + ' wrong · ' + marks.filter(m => m === 'idk').length + ' unknown' }),
         latest, correction ? el('div', { class:'model-fix' }, correction) : '', f ? el('div', { class:'model-time', text:timing }) : '', table,
-        el('p', { text:'Predicted is the chance of a correct answer before grading, averaged across words. Bits measure surprise at the actual result. Lower average bits per mark is better.' }),
+        el('p', { text:'Predicted is the chance of a correct answer before grading, averaged across words. Bits measure surprise at the actual result. Lower average bits per mark is better.' +
+          (revision ? ' Averages cover the model version shown. Weights are current.' : '') }),
         el('details', null, el('summary', { text:'How the models work' }),
-          el('p', { text:'Pooled uses HSK, frequency, shared characters and prior practice. The two memory models give extra weight to either “I don’t know” or wrong attempts.' }),
+          el('p', { text:'Pooled compares words at the same HSK level, accounting for frequency, earlier practice and shared characters. Basic numbers also inform one another. The two memory models give extra weight to either “I don’t know” or wrong attempts.' }),
           el('p', { text:'Lexical uses word lists, grammar and topic cues. Session adds timing, recent results, hints and previous encounters. Weights update separately for each skill.' }),
           el('p', { text:'Earlier practice helps train the models. Only predictions recorded before an answer count toward the averages. A session restarts after 30 minutes away.' })));
     }
@@ -1353,8 +1356,8 @@
       el('span', { text: sentence ? current.ws.length + ' words' : '#' + (current.index + 1) })) : null;
     const info = test && hsk.review ? reviewInfo(current) : test && hsk.kind !== 'order' ? el('button', { class: 'hsk-gain', text: current.gain.toFixed(2) + ' bits',
       title: 'Expected information gain', onclick: () => toast(sentence
-        ? 'Estimated uncertainty removed by checking ' + current.ws.length + ' distinct words. Repeated words count once.'
-        : 'Estimated uncertainty removed by one answer. A higher number means a more informative question.') }) : null;
+        ? 'Estimated information from distinct words. Words tested in this skill in the last 20 hours add no extra bits.'
+        : 'Estimated information from one answer. Adaptive Test rests words tested in this skill for 20 hours when possible.') }) : null;
     return el('div', { class: 'hsk-header' },
       el('h1', { text: 'HSK vocab' }),
       el('div', { class: 'hsk-tabs', role: 'group', 'aria-label': 'Vocabulary activity' },

@@ -4,7 +4,10 @@
   const base = typeof module !== 'undefined' && module.exports ? require('./adaptive') : root.HanyuModel;
   const { grid, channels, posterior, summarize } = base;
   const names = ['Pooled', 'Memory · IDK', 'Memory · wrong', 'Lexical', 'Session'];
-  const WIDTH = 96, DAY = 86400000, BREAK = 30 * 60000, VERSION = 1;
+  // The three memory estimates are identical for an untested word. Give the
+  // shared prior, lexical regression and session regression one third each.
+  const startingWeights = [1/9, 1/9, 1/9, 1/3, 1/3];
+  const WIDTH = 96, DAY = 86400000, BREAK = 30 * 60000, VERSION = 2;
   const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
   const sigmoid = z => 1 / (1 + Math.exp(-z));
   const round = x => Math.round(x * 1e6) / 1e6;
@@ -36,7 +39,8 @@
     Array.from({length:WIDTH}, (_, k) => Math.sin((j+3)*(k+11)*13.191 + j*.7)*.53));
   function regression() {
     const beta = vector(WIDTH), variance = vector(WIDTH,.17);
-    variance[0] = .7;
+    // Rely more on the separate level intercepts than on a shared bias.
+    variance[0] = .1;
     function project(f, offset) {
       let z = offset, v = 0;
       for (let i=0; i<f.length; i++) {
@@ -73,7 +77,7 @@
 
   function component() {
     return { memories: new Map(), lex: regression(), context: regression(), unknown:1, wrong:1,
-      weights: names.map(() => 1/names.length), history: [], tasks: new Map() };
+      weights: startingWeights.slice(), forecasts:0, history: [], tasks: new Map() };
   }
   const taskSkill = e => {
     if (e.skill) return e.skill;
@@ -143,13 +147,13 @@
     // Compact FSRS grades for counterfactual reviews of any skill, including listening.
     m.attempts.push([t, tz, !ok ? 1 : m.assisted ? 2 : 3]);
   }
-  function faded(m, t, pooled, d, emphasis) {
+  function faded(m, t, pooled, emphasis) {
     if (!m?.count) return pooled.mass;
     const r = retention(m,t), ll = vector(grid.length);
     for (let j=0;j<ll.length;j++) {
       ll[j] = r * (m.success[j] + (1+emphasis)*m.unknown[j] + (1-emphasis)*m.wrong[j]);
     }
-    return posterior(pooled.prior, {ll, n:m.count}, d==='other'?'m':d).mass;
+    return base.condition(pooled.priorMass, ll);
   }
 
   // Training features are built from earlier activity. Session clocks and recent pace are
@@ -200,8 +204,11 @@
         for (let j=0;j<width;j++) activation += layer[j]*context[j];
         context.push(.6*Math.tanh(activation));
       }
-      const offset = x && d!=='other' ? .6*(bank.level-x.level) - (d==='r'?.7:d==='l'?.35:0) : 0;
-      return { lex, context, offset };
+      const offset = x && d!=='other' ? base.initialLogOdds(x,bank.level,d) : 0;
+      // Permit a learner to know nearly all of one level and little of the
+      // next. A single shared slope cannot express a sharp boundary.
+      const levels = [1,2,3,4,5,6].map(level => x?.level===level ? 2.5 : 0);
+      return { lex:lex.concat(levels), context:context.concat(levels), offset };
     }
 
     function encounter(w,t) {
@@ -225,14 +232,20 @@
         const kernel = kernelFor(e,d);
         const time = f?.at || Math.max(state.start,t-Math.min(e.ms||0,5*60000));
         const elapsedMs = f?.sessionMs ?? Math.max(0,time-state.start);
-        if (f?.version===VERSION) {
+        if (f?.version===1 || f?.version===VERSION) {
           const result = surprise(f, marks);
           if (result) {
             group.history.push({ id:e.id, t:e.t, type, marks, f, bits:result.bits, corrected:fixed.has(e.id) });
-            // Bayesian model averaging with a small switching probability, so recovery is possible.
-            const likelihood = result.bits.slice(0,-1).map((b,i) => group.weights[i]*2 ** -b);
-            const z = sum(likelihood);
-            group.weights = likelihood.map(v => .97*v/z + .03/names.length);
+            // Preserve earlier scores and train on all grades. Only predictions
+            // made by this generation of models determine its relative weights.
+            if (f.version===VERSION) {
+              const likelihood = result.bits.slice(0,-1).map((b,i) => group.weights[i]*2 ** -b);
+              const z = sum(likelihood);
+              // Let a model recover from early misses, then retain more of
+              // the accumulated evidence as the comparison grows.
+              const share = Math.max(.001, 1/(19 + ++group.forecasts));
+              group.weights = likelihood.map((v,i) => (1-share)*v/z + share*startingWeights[i]);
+            }
           }
         }
         const slow = hard.has(e.id) || e.hard || (e.ms>18000 && type!=='hskSentence');
@@ -285,7 +298,7 @@
       function combine(w,d,pool,type = format || ({m:'vocabChoice',r:'vocabWord',l:'hskListen'})[d]) {
         const group = groups[d], trace = group.memories.get(w);
         const x = inputs(d,w,t,state,tz,sessionMs,type);
-        const distributions = [pool.mass, faded(trace,t,pool,d,.35), faded(trace,t,pool,d,-.35),
+        const distributions = [pool.mass, faded(trace,t,pool,.35), faded(trace,t,pool,-.35),
           group.lex.distribution(x.lex,x.offset),group.context.distribution(x.context,x.offset)];
         const mass = vector(grid.length);
         for (let k=0;k<distributions.length;k++) {
@@ -311,8 +324,10 @@
           lagMs.push(elapsed(t,g.memories.get(w)?.last));
           wordLagMs.push(elapsed(t,tested.get(w)));
         }
+        const weights = g.weights.slice(0,-1).map(round);
+        weights.push(round(1-sum(weights)));
         return { version:VERSION, skill, at:t, opened, sessionMs, sinceOpenMs:Math.max(0,t-opened),
-          lagMs, wordLagMs, weights:g.weights.map(round), p, abstain:round(g.unknown/(g.unknown+g.wrong)) };
+          lagMs, wordLagMs, weights, p, abstain:round(g.unknown/(g.unknown+g.wrong)) };
       }
       return { ...fit, groups, predict, sessionMs, at:t };
     }
