@@ -1,7 +1,7 @@
 (function () {
   'use strict';
   const D = window.DATA, F = window.FSRS;
-  const RELEASE = 49;         // shown in the menu; goes up with the cache name in sw.js
+  const RELEASE = 50;         // shown in the menu; goes up with the cache name in sw.js
   const SENT_REST = 20 * 3600000;      // a sentence is not shown again within this time
   const TARGET_R = 0.85;      // aim to remember about 85% at the moment of review
   const DUE_THRESHOLD = 15;   // nothing new while this many parts are below target
@@ -264,6 +264,7 @@
     events.forEach(e => { if (!undone.has(e.id)) apply(e); });
     if (idle === 'lessons') refreshLessonScores();
     if (idle === 'hsk') refreshHskScores();
+    hsk?.last?.refresh();
   }
   // Practice and /vocab/ can be open in separate tabs with the same device and sequence number.
   const logSession = Math.random().toString(36).slice(2, 11);
@@ -273,8 +274,8 @@
     if (idle === 'lessons' && ev.k === 'mark') refreshLessonScores();
     if (idle === 'hsk' && ev.k === 'mark') refreshHskScores(hsk.rows.values(), ev.w);
     persist([ev]).then(saved => {
-      if (ev.hsk && current?.receipt?.id === ev.id) {
-        current.receipt.local = saved;
+      if (ev.hsk && hsk?.receipt?.id === ev.id) {
+        hsk.receipt.local = saved;
         updateHskReceipt();
       } else if (!saved) toast('Could not save this action on the device.');
     });
@@ -345,8 +346,8 @@
           const out = await gh('PUT', 'contents/' + encPath(path), { body });
           st.sync.seen[path] = out.content.sha;
           st.sync.pushed[month] = mine[month].length;
-          if (current?.receipt && mine[month].some(e => e.id === current.receipt.id)) {
-            current.receipt.synced = true;
+          if (hsk?.receipt && mine[month].some(e => e.id === hsk.receipt.id)) {
+            hsk.receipt.synced = true;
             updateHskReceipt();
           }
         }
@@ -799,7 +800,7 @@
     if (e.key === 'Escape' && vocabBack) { e.preventDefault(); return backFromVocab(); }
     if (!$('menu').hidden) return;
     if (hsk && (e.repeat || e.altKey || e.ctrlKey || e.metaKey || !$('wordmenu').hidden)) return;
-    if (hsk && e.key === 'Enter' && e.target.tagName === 'BUTTON') return;
+    if (hsk && e.key === 'Enter' && (e.target.tagName === 'BUTTON' || e.target.closest('.hsk-last'))) return;
     if (e.key === 'Enter' && onEnter) { e.preventDefault(); onEnter(); }
     else if (onDigit && (hsk ? /^[0-9]$/ : /^[1-4]$/).test(e.key) && document.activeElement.tagName !== 'INPUT') {
       e.preventDefault();
@@ -863,6 +864,7 @@
   }
   function exitHsk() {
     if (!hsk) return;
+    hsk.last?.flush();
     hsk.observer?.disconnect();
     hsk = null;
     document.body.classList.remove('hsk-page');
@@ -1156,8 +1158,7 @@
       hsk.reverse = st.hskReverse = !hsk.reverse;
       save();
       if (!test) return showHskList(hskTopRow());
-      if (current.done) nextHskWord();
-      else showHskTest(current.index);
+      showHskTest(current.index);
     };
     return el('div', { class: 'hsk-header' },
       el('h1', { text: 'HSK vocab' }),
@@ -1259,6 +1260,7 @@
   }
 
   function showHskList(anchor) {
+    hsk.last?.flush();
     if (anchor != null && !hsk.matches?.includes(anchor)) hsk.query = '';
     current = null; idle = 'hsk';
     main.classList.add('hsk-list');
@@ -1359,13 +1361,13 @@
   }
 
   function nextHskWord() {
-    st.hskNext = hsk.list[(current.index + 1) % hsk.list.length].w;
-    save();
+    const index = (current.index + 1) % hsk.list.length;
+    if (st.hskNext !== hsk.list[index].w) { st.hskNext = hsk.list[index].w; save(); }
     if (window.__reloadWanted) return location.reload();
-    showHskTest((current.index + 1) % hsk.list.length);
+    showHskTest(index, current.done);
   }
 
-  function showHskTest(index) {
+  function showHskTest(index, announce = false) {
     const list = hsk.list;
     if (index == null) index = hsk.query.trim() ? hsk.matches[0] : Math.max(0, list.findIndex(x => x.w === st.hskNext));
     const start = index;
@@ -1389,12 +1391,15 @@
     const submit = (ans, result, picked) => {
       if (task.done || current !== task || leavingVocab) return;
       task.done = true;
+      hsk.last?.flush();
+      const before = Math.round(100 * partR(word.w, task.part, new Date()));
       st.hskNext = list[(index + 1) % list.length].w;
       st.counter++;
       const ev = recordVocabAnswer({ w: word.w, type, ans, mark: result, auto: result, picked, hsk: { level: word.lv, rank: index + 1 },
         hint: task.hint, hintLetters: task.hintLetters, shown: reverse ? hskEnglish(word) : opts.map(x => x.w) },
         Date.now() - task.started);
-      showHskResult(ev);
+      hsk.last = hskResult(ev, before);
+      nextHskWord();
     };
     idkNow = () => submit('', 'idk');
     const controls = el('div', { class: 'under hsk-controls' },
@@ -1402,6 +1407,10 @@
       el('button', { class: 'idk', text: "✗ I don't know", onclick: idkNow }),
       el('button', { class: 'know', text: 'Trivially easy', onclick: () => mark(word.w, 'easy') }));
     const header = hskHeader(true);
+    const notice = el('div', { class: 'hsk-notice', role: 'status' }, announce ? hsk.last.notice : null);
+    // Starting the same word again from the list must not show its solution.
+    const previous = hsk.last?.w === word.w ? null : hsk.last?.footer;
+    const display = (...question) => renderScreen(header, [notice, ...question, controls, previous]);
     if (reverse) {
       const input = textInput('汉字');
       input.setAttribute('aria-label', 'Chinese translation');
@@ -1411,8 +1420,8 @@
         if (!result) return input.focus();
         submit(answer, result);
       };
-      renderScreen(header, [el('div', { class: 'en hsk-question', text: hskEnglish(word) }),
-        input, hskHint(task, input), el('button', { class: 'primary', text: 'Check', onclick: check }), controls]);
+      display(el('div', { class: 'en hsk-question', text: hskEnglish(word) }),
+        input, hskHint(task, input), el('button', { class: 'primary', text: 'Check', onclick: check }));
       onEnter = check;
       input.focus();
     } else {
@@ -1421,34 +1430,53 @@
       };
       const buttons = opts.map((x, i) => el('button', { class: 'choice', onclick: () => choose(i) },
         el('span', { class: 'hsk-digit', text: (i + 1) % 10 }), el('span', { text: hskEnglish(x) })));
-      renderScreen(header, [bigWord(word.w, true), el('div', { class: 'choices hsk-choices' }, buttons), controls]);
+      display(bigWord(word.w, true), el('div', { class: 'choices hsk-choices' }, buttons));
       onDigit = choose;
     }
   }
 
   function updateHskReceipt() {
-    const receipt = current?.receipt;
+    const receipt = hsk?.receipt;
     if (!receipt) return;
     receipt.label.classList.toggle('save-error', !receipt.synced && receipt.local === false);
     receipt.label.textContent = receipt.synced ? 'Synced' : receipt.local === false ? 'Not saved on device'
       : receipt.local ? 'Saved on device' : 'Saving…';
   }
 
-  function showHskResult(ev) {
-    const word = byWord[ev.w], right = ev.verdict === 'right', unsure = ev.verdict === 'unchecked';
-    const label = ev.idk ? 'Here it is' : unsure ? 'Not checked' : right ? 'Right' : 'Wrong';
-    const feedback = feedbackBits(() => ({ w: word.w, type: ev.type, ans: ev.ans }));
-    const next = () => { feedback.flush(); nextHskWord(); };
-    current.receipt = { id: ev.id, label: el('span', { class: 'hsk-receipt' }) };
+  // The next prompt is live immediately. All controls below it belong to the answer just logged.
+  function hskResult(ev, before) {
+    const w = ev.w, word = byWord[w], right = ev.verdict === 'right', part = TASK[ev.type].part;
+    const after = Math.round(100 * partR(w, part, new Date()));
+    const delta = after - before;
+    const notice = el('span', { class: right ? 'right' : 'wrong' }, right ? 'Correct' : 'Incorrect');
+    // A first miss can replace a low prior with a higher score. Never present that as a gain.
+    if (right ? delta > 0 : delta < 0) {
+      notice.append(el('b', { class: 'hsk-delta', text: (delta > 0 ? '+' : '−') + Math.abs(delta) + '%',
+        title: PARTS[part] + ' ' + before + '% → ' + after + '%' }));
+    }
+    const receipt = hsk.receipt = { id: ev.id, label: el('span', { class: 'hsk-receipt' }) };
     updateHskReceipt();
-    renderScreen(hskHeader(true), [
-      el('div', { class: 'verdict ' + ev.verdict, role: 'status' }, current.receipt.label, label,
-        !right && ev.ans ? el('div', { class: 'vline', text: (ev.picked ? 'You chose “' : 'You typed “') + ev.ans + '”' }) : null),
-      wordCard(word.w, right ? 'right' : unsure ? 'unchecked' : 'missed', ev, true),
-      word.s.length ? hskExamples(word) : null,
-      el('button', { class: 'primary', text: 'Next', onclick: next }),
-      careBar(word.w, null, feedback.flush, nextHskWord), feedback.parts]);
-    onEnter = () => { if (document.activeElement.tagName === 'INPUT') feedback.flush(); else next(); };
+    const mark = el('b', { class: 'hsk-outcome' });
+    const refresh = () => {
+      const correct = right || okayRefs.has(ev.id);
+      mark.textContent = correct ? '✓' : '✗';
+      mark.setAttribute('aria-label', correct ? 'Correct' : 'Incorrect');
+      if (!right) notice.hidden = correct;
+    };
+    refresh();
+    const review = el('details', { class: 'hsk-review' },
+      el('summary', null, mark, el('span', { class: 'zh', text: w }), ' ' + readings(w) + ' · ' + word.def),
+      !right && ev.ans ? el('div', { text: (ev.picked ? 'You chose “' : 'You typed “') + ev.ans + '”' }) : null,
+      ev.verdict === 'unchecked' ? el('div', { text: 'Possible alternative. No penalty.' }) : null,
+      word.s.length ? hskExamples(word) : null);
+    const feedback = feedbackBits(() => ({ ref: ev.id, w, type: ev.type, ans: ev.ans }), w);
+    const offers = right ? rightOffers(w, rec(w), ev)
+      : missedOffers(w, rec(w), ev, ev.verdict === 'unchecked' ? 'unchecked' : 'missed');
+    const care = careBar(w, null, feedback.flush, () => { care.hidden = true; });
+    const footer = el('section', { class: 'hsk-last', 'aria-label': 'Previous answer', 'data-word': w },
+      el('div', { class: 'hsk-summary' }, review, receipt.label),
+      el('div', { class: 'hsk-actions' }, offers, care), feedback.parts);
+    return { w, notice, footer, refresh, flush: feedback.flush };
   }
 
   const LESSON_DAY = 86400000;
@@ -1688,7 +1716,7 @@
       ctx === 'missed' && r.mark !== 'unknown' ? (() => { const b = el('button', { class: 'dont', text: "✗ I didn't know this at all", onclick: () => { mark(w, 'unknown'); b.disabled = true; b.textContent = 'Noted'; } }); return b; })() : null].filter(Boolean);
     return kids.length ? el('div', { class: 'under ' + (kids.length === 2 ? 'two' : 'one') }, kids) : null;
   }
-  function wordCard(w, ctx, ansEv, official = false) {
+  function wordCard(w, ctx, ansEv) {
     const word = byWord[w], r = K.w[w] || { parts: {} }, now = new Date();
     const one = p => {
       const part = r.parts[p], v = retr(part, now);
@@ -1702,7 +1730,7 @@
     };
     return [el('div', { class: 'wordcard' },
       wordEl('span', w, null, { class: 'h', text: w }), el('span', { class: 'pinyin', text: readings(w) }),
-      official ? el('div', { class: 'def', text: word.def }) : defView(word, 'def'),
+      defView(word, 'def'),
       el('div', { class: 'parts' }, Object.keys(PARTS).map(one))),
       ctx === 'missed' || ctx === 'unchecked' || ctx === 'wrong' ? missedOffers(w, r, ansEv, ctx) : null,
       ctx === 'right' ? rightOffers(w, r, ansEv) : null];
@@ -2019,7 +2047,7 @@
   // short things to tick under Feedback, from what the learner has complained about so far
   const FLAGS = ['bad item', 'too easy', 'too hard', 'guessable without the Chinese', 'the English gives it away', 'marked unfairly', 'bad translation',
     'unclear', 'seen too often', 'dull', 'liked this'];
-  function feedbackBits(about) {
+  function feedbackBits(about, previousWord) {
     const flagRow = el('div', { class: 'flags' });
     FLAGS.forEach(f => {
       const b = el('button', { text: f, onclick: () => { const on = b.classList.toggle('on'); log(Object.assign({ k: 'flag', flag: f, on }, about())); } });
@@ -2027,8 +2055,27 @@
     });
     const note = el('input', { type: 'text', placeholder: 'note (optional)' });
     const flush = noteSaver(note, about);
-    const more = el('div', { class: 'feedback', hidden: '' }, flagRow, el('div', { class: 'note' }, note));
-    const link = el('button', { class: 'hint fb', text: 'Feedback', onclick: () => { more.hidden = !more.hidden; } });
+    const more = el('div', { class: 'feedback', hidden: '' }, flagRow, previousWord ? null : el('div', { class: 'note' }, note));
+    const link = el('button', { class: 'hint fb', text: previousWord ? 'Flags' : 'Feedback', 'aria-expanded': 'false',
+      onclick: () => { more.hidden = !more.hidden; link.setAttribute('aria-expanded', String(!more.hidden)); } });
+    if (previousWord) {
+      note.placeholder = 'Feedback on ' + previousWord;
+      note.setAttribute('aria-label', note.placeholder);
+      // Writing a comment on the previous word should not inflate the next response time.
+      note.addEventListener('focus', () => {
+        const task = current, start = Date.now();
+        note.addEventListener('blur', () => {
+          if (current === task && !task.done) task.started += Date.now() - start;
+        }, { once: true });
+      });
+      note.addEventListener('keydown', e => {
+        if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+        e.stopPropagation(); e.preventDefault();
+        flush(); note.blur();
+        main.querySelector('input[lang="zh-CN"]')?.focus();
+      });
+      return { flush, parts: [el('div', { class: 'note' }, note, link), more] };
+    }
     return { flush, parts: [link, more] };
   }
   function noteSaver(note, about) {

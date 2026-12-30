@@ -276,7 +276,7 @@ button.vlink:hover { color: var(--fg); }
 .hsk-header .hsk-start { min-width: 132px; min-height: 50px; font-size: 22px; font-weight: 600; border-radius: 8px; }
 .hsk-position { display: flex; gap: 12px; align-items: center; white-space: nowrap; }
 .hsk-position .hsk-level { font-size: 14px; color: var(--fg); }
-.hsk-receipt { float: right; padding-top: 3px; font-size: 12px; font-weight: 400; color: var(--unk); }
+.hsk-receipt { padding-top: 3px; font-size: 12px; white-space: nowrap; color: var(--unk); }
 .hsk-receipt.save-error { color: var(--bad); font-weight: 600; }
 .hsk-header button:disabled { opacity: .4; }
 .hsk-header .hsk-dir { margin-left: auto; }
@@ -349,8 +349,47 @@ main > .hsk-examples { margin: 10px 0; }
 .hsk-page .under, .hsk-page button.primary { margin-top: 8px; }
 .hsk-page button.primary { padding: 8px; }
 .hsk-page .under button { height: 40px; }
-.hsk-page .wordcard { margin: 8px 0; padding: 6px 12px; }
-.hsk-page .wordcard .def { margin: 2px 0; font-size: 15px; }
+.hsk-notice { height: 26px; text-align: center; }
+.hsk-notice span:not([hidden]) {
+  display: inline-flex; gap: 8px; align-items: baseline; padding: 2px 12px;
+  font-size: 15px; font-weight: 600; line-height: 22px; border-radius: 6px;
+  animation: hsk-result 1.6s ease-out both;
+}
+.hsk-notice .right { color: var(--ok); background: var(--okbg); }
+.hsk-notice .wrong { color: var(--bad); background: var(--badbg); }
+.hsk-delta { font-variant-numeric: tabular-nums; }
+@keyframes hsk-result {
+  0% { transform: translateY(5px); }
+  12%, 77% { opacity: 1; transform: translateY(0); }
+  100% { opacity: 0; transform: translateY(-5px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hsk-notice span:not([hidden]) { animation: none; }
+}
+.hsk-last {
+  margin-top: 14px; padding-top: 8px; border-top: 1px solid var(--line);
+  font-size: 13px; color: var(--unk);
+}
+.hsk-summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: start; }
+.hsk-review { overflow-wrap: anywhere; }
+.hsk-review summary { cursor: pointer; }
+.hsk-review:not([open]) summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hsk-review summary .zh { font-size: 17px; color: var(--fg); }
+.hsk-review .hsk-examples { margin-block: 4px; }
+.hsk-outcome { color: var(--bad); margin-right: 5px; }
+.hsk-outcome[aria-label=Correct] { color: var(--ok); }
+.hsk-actions { display: flex; flex-wrap: wrap; column-gap: 16px; }
+.hsk-actions .under:not([hidden]) { display: contents; }
+.hsk-actions .under[hidden] { display: none; }
+.hsk-actions .under button {
+  min-height: 28px; height: auto; padding: 2px 0; font-size: 12px; border: 0;
+  color: var(--unk); background: none;
+}
+.hsk-actions .under button.know { color: var(--ok); }
+.hsk-actions .under button:hover { text-decoration: underline; }
+.hsk-last .note { display: flex; align-items: center; gap: 10px; margin-top: 4px; }
+.hsk-last .note input { min-width: 0; font: inherit; padding: 6px 8px; }
+.hsk-last .note .fb { margin: 0; padding: 6px 2px; }
 .hsk-hint { display: flex; align-items: center; gap: 12px; min-height: 32px; }
 .hsk-hint button.hint { font-size: 14px; margin: 0 0 0 auto; padding: 5px 2px 5px 16px; }
 .hsk-hint button:disabled { text-decoration: none; opacity: .5; }
