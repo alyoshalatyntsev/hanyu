@@ -124,10 +124,10 @@
 
   function memory() {
     return { success: vector(grid.length), wrong: vector(grid.length), unknown: vector(grid.length),
-      count:0, hits:0, idk:0, hints:0, slow:0, stability:3, last:null };
+      count:0, hits:0, idk:0, hints:0, slow:0, stability:3, last:null, attempts:[] };
   }
   const retention = (m,t) => m.last === null ? 1 : fresh(t,m.last,m.stability*DAY);
-  function practice(m,t,mark,kernel,weight,slow,hint) {
+  function practice(m,t,mark,kernel,weight,slow,hint,tz) {
     const r = retention(m,t), ok = mark === 'right';
     const logs = ok ? kernel.yes : kernel.no;
     const update = ok ? m.success : mark === 'idk' ? m.unknown : m.wrong;
@@ -139,6 +139,9 @@
     m.stability = clamp(ok ? m.stability*(spaced ? 2 : 1.18)*(slow||hint ? .85 : 1) : m.stability*.6, .5, 120);
     m.count++; m.hits+=Number(ok); m.idk+=Number(mark==='idk'); m.slow+=Number(slow);
     m.hints+=Number(hint); m.last=t;
+    m.lastMark=mark; m.assisted=!!(slow || hint);
+    // Compact FSRS grades for counterfactual reviews of any skill, including listening.
+    m.attempts.push([t, tz, !ok ? 1 : m.assisted ? 2 : 3]);
   }
   function faded(m, t, pooled, d, emphasis) {
     if (!m?.count) return pooled.mass;
@@ -246,7 +249,7 @@
           group.lex.learn(x.lex, x.offset, kernel, Number(ok), precision);
           group.context.learn(x.context, x.offset, kernel, Number(ok), precision);
           if (!group.memories.has(w)) group.memories.set(w,memory());
-          practice(group.memories.get(w), t, mark, kernel, weight, slow, !!e.hint);
+          practice(group.memories.get(w), t, mark, kernel, weight, slow, !!e.hint, e.tz??-480);
           const rate = group.tasks.get(type) || [1,2];
           rate[0]+=Number(ok); rate[1]++; group.tasks.set(type,rate);
           tested.set(w,t);

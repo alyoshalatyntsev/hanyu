@@ -272,8 +272,16 @@ button.vlink:hover { color: var(--fg); }
 .hsk-header { max-width: 1000px; margin: auto; display: flex; align-items: center; gap: 10px; }
 .hsk-header h1 { font-size: 17px; color: var(--fg); margin: 0; }
 .hsk-header button { min-height: 30px; font-size: 14px; padding: 3px 10px; border-radius: 6px; }
-.hsk-header .hsk-mode { background: var(--fg); border-color: var(--fg); color: white; min-width: 52px; }
-.hsk-header .hsk-start { min-width: 132px; min-height: 50px; font-size: 22px; font-weight: 600; border-radius: 8px; }
+.hsk-tabs { display: flex; gap: 5px; }
+.hsk-tabs button { font-weight: 500; }
+.hsk-tabs .hsk-start, .hsk-tabs [aria-pressed=true] {
+  background: var(--fg); border-color: var(--fg); color: white;
+}
+.hsk-tabs [aria-pressed=true] { cursor: default; }
+.hsk-header:has(.hsk-find) .hsk-tabs button {
+  min-width: 132px; min-height: 50px; font-size: 22px; font-weight: 600; border-radius: 8px;
+}
+.hsk-header:has(.hsk-find) .hsk-review-start { border-color: var(--fg); }
 .hsk-position { display: flex; gap: 12px; align-items: center; white-space: nowrap; }
 .hsk-position .hsk-level { font-size: 14px; color: var(--fg); }
 .hsk-receipt { padding-top: 3px; font-size: 12px; white-space: nowrap; color: var(--unk); }
@@ -392,6 +400,7 @@ main > .hsk-examples { margin: 10px 0; }
 .hsk-review { overflow-wrap: anywhere; }
 .hsk-review summary { cursor: pointer; }
 .hsk-review:not([open]) summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hsk-review.hsk-correction:not([open]) summary { white-space: normal; }
 .hsk-review summary .zh { font-size: 17px; color: var(--fg); }
 .hsk-review .hsk-examples { margin-block: 4px; }
 .hsk-outcome { color: var(--bad); margin-right: 5px; }
@@ -440,22 +449,31 @@ main > .hsk-examples { margin: 10px 0; }
   .hsk-row:has(.hsk-en[aria-expanded=true]) { padding-block: 4px; }
   .hsk-row .hsk-en:hover { color: var(--accent); }
 }
+@media (max-width: 1070px) {
+  .hsk-header:has(.hsk-find) h1, .hsk-find .small { display: none; }
+}
 @media (max-width: 920px) {
   .hsk-header h1 { display: none; }
   .hsk-header { gap: 7px; }
-  .hsk-find .small { display: none; }
+  .hsk-header:has(.hsk-find) .hsk-tabs button { min-width: 110px; }
 }
 @media (max-width: 760px) {
-  .hsk-page header { grid-template-columns: 52px minmax(0, 1fr) 34px; padding: 4px 7px; }
-  .hsk-page #menuBtn { padding: 2px 4px; }
-  .hsk-header { flex-wrap: wrap; gap: 5px 8px; }
+  .hsk-page header { display: block; padding: 4px 7px; }
+  .hsk-page #menuBtn, .hsk-page #backBtn { position: absolute; top: 4px; min-height: 30px; }
+  .hsk-page #menuBtn { padding: 2px 4px; right: 7px; }
+  .hsk-page #backBtn { left: 7px; }
+  .hsk-page header:has(.hsk-find) :is(#backBtn, #menuBtn) { min-height: 48px; }
+  .hsk-header { display: grid; grid-template-columns: auto 1fr auto auto; gap: 5px 6px; }
   .hsk-header button { padding: 3px 6px; }
-  .hsk-header:has(.hsk-find) { display: grid; grid-template-columns: 1fr auto auto; }
-  .hsk-header .hsk-kind { order: 2; font-size: 13px; padding: 1px 3px; }
-  .hsk-header:has(.hsk-find) .hsk-kind { grid-row: 2; grid-column: 2 / -1; width: 100%; }
-  .hsk-header .hsk-gain { order: 3; }
-  .hsk-header .hsk-start { min-width: clamp(110px, 30vw, 132px); min-height: 48px; }
-  .hsk-find { order: 1; grid-row: 2; grid-column: 1; }
+  .hsk-header .hsk-tabs { grid-row: 1; grid-column: 1 / -1; margin: 0 34px 0 52px; justify-content: center; }
+  .hsk-tabs button { flex: 1; max-width: 132px; }
+  .hsk-header:has(.hsk-find) { grid-template-columns: minmax(0, 1fr) auto auto auto; }
+  .hsk-header:has(.hsk-find) .hsk-tabs button { min-width: 110px; min-height: 48px; }
+  .hsk-header .hsk-kind { font-size: 13px; padding: 1px 3px; min-width: 0; }
+  .hsk-header:has(.hsk-gain) { grid-template-columns: auto minmax(0, 1fr) auto auto auto; }
+  .hsk-position, .hsk-find, .hsk-header .hsk-kind, .hsk-header .hsk-gain,
+  .hsk-header .hsk-dir, .hsk-header .hsk-listen { grid-row: 2; }
+  .hsk-header .hsk-gain { font-size: 12px; }
   .hsk-find input { font-size: 16px; max-width: none; padding: 2px 6px; height: 30px; }
   .hsk-position, .hsk-find .small { font-size: 12px; }
   main.hsk-list { padding-inline: 5px; }
@@ -486,7 +504,9 @@ main > .hsk-examples { margin: 10px 0; }
   .hsk-position { display: grid; gap: 0; line-height: 1.3; text-align: left; }
 }
 @media (max-width: 355px) {
-  .hsk-page header { grid-template-columns: 42px minmax(0, 1fr) 24px; padding-inline: 3px; }
+  .hsk-page header { padding-inline: 3px; }
+  .hsk-header .hsk-tabs { margin-inline: 46px 34px; }
+  .hsk-header .hsk-kind { font-size: 12px; padding: 1px; }
   .hsk-header { column-gap: 4px; }
   .hsk-header button { font-size: 13px; padding-inline: 3px; }
   .hsk-position { font-size: 10px; }

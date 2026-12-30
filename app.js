@@ -2,7 +2,7 @@
   'use strict';
   const D = window.DATA, F = window.FSRS, forecasts = window.HanyuForecast;
   const openedAt = Date.now();
-  const RELEASE = 51;         // shown in the menu; goes up with the cache name in sw.js
+  const RELEASE = 52;         // shown in the menu; goes up with the cache name in sw.js
   const SENT_REST = 20 * 3600000;      // a sentence is not shown again within this time
   const TARGET_R = 0.85;      // aim to remember about 85% at the moment of review
   const DUE_THRESHOLD = 15;   // nothing new while this many parts are below target
@@ -1224,7 +1224,7 @@
       const rows = Object.values(groups).flatMap(g => g.history).sort((a,b) => a.t.localeCompare(b.t))
         .map(row => {
           const e = byId.get(row.id);
-          return { ...row, words: e.ws || (e.w ? [e.w] : []), sid: e.sid, rid: e.rid, responseMs: e.ms, hintLetters: e.hintLetters };
+          return { ...row, hsk:e.hsk, words: e.ws || (e.w ? [e.w] : []), sid: e.sid, rid: e.rid, responseMs: e.ms, hintLetters: e.hintLetters };
         });
       const url = URL.createObjectURL(new Blob([JSON.stringify({ names, rows })], { type: 'application/json' }));
       el('a', { href: url, download: 'hanyu-forecasts.json' }).click();
@@ -1256,7 +1256,7 @@
       prev.disabled = index <= 0;
       next.disabled = index === history.length - 1;
       const e = row && byId.get(row.id);
-      const detail = row ? (e.ws ? e.ws.join(' ') + ' · ' + row.marks.filter(m => m === 'right').length + '/' + row.marks.length
+      const detail = row ? (e.hsk?.mode === 'review' ? 'Review · ' : '') + (e.ws ? e.ws.join(' ') + ' · ' + row.marks.filter(m => m === 'right').length + '/' + row.marks.length
         : [e.w || TASKNAME[row.type] || 'Passage', label[row.marks[0]], row.corrected ? 'corrected' : ''].filter(Boolean).join(' · ')) : '';
       const latest = row ? el('div', { class:'model-row model-history' }, prev, el('span', { text: (index+1) + '/' + history.length + ' · ' + detail }), next)
         : el('div', { class:'model-history', text: f ? 'Current question' : 'No scored predictions yet.' });
@@ -1280,10 +1280,38 @@
     dialog.showModal();
   }
 
+  // Review uses the same prompts and grading as Test. Changing activity never
+  // answers the current question or moves the saved frequency-order cursor.
+  function startHsk(review) {
+    if (current?.hsk) restHskPrompt();
+    hsk.review = review;
+    hsk.kind = review ? (hsk.kind === 'sentence' ? 'sentence' : 'adaptive') : st.hskKind || 'adaptive';
+    showHskTest(!review && !current && hsk.query.trim() ? hsk.matches[0] : null);
+  }
+
+  const reviewReasons = {
+    wrong: ['Past miss', 'Your last attempt was incorrect.'],
+    idk: ['Unknown', 'You marked this as unknown last time.'],
+    assisted: ['Difficult', 'The last attempt was slow, marked hard or needed a hint.'],
+    due: ['Due', 'The spaced review interval has passed.'],
+    personal: ['Your list', 'This is lesson vocabulary or a word you wanted to learn.'],
+    studied: ['Practised', 'You have already studied this word in Hanyu.'],
+    usage: ['Usage', 'There is little practice history yet, so usage helps set the priority.']
+  };
+  function reviewInfo(task) {
+    const [label, why] = reviewReasons[task.review.reason];
+    return el('button', { class: 'hsk-gain hsk-why', text: label, title: 'Why review this?',
+      onclick: () => toast((task.ws ? 'Main target · ' : '') + why +
+        ' Review estimates what practice now could help you remember in a week.') });
+  }
+
   function hskHeader(test, find) {
     const change = (key, value) => {
       const anchor = test ? null : hskTopRow();
-      if (key === 'kind') hsk.kind = st.hskKind = value;
+      if (key === 'kind') {
+        hsk.kind = value;
+        if (!hsk.review) st.hskKind = value;
+      }
       if (key === 'audio') hsk.listening = st.hskListening = !hsk.listening;
       if (key === 'direction') {
         if (!hsk.listening) hsk.reverse = st.hskReverse = !hsk.reverse;
@@ -1295,22 +1323,28 @@
     };
     const mode = el('select', { class: 'hsk-kind', 'aria-label': 'Question selection',
       onchange: e => change('kind', e.target.value) },
-      el('option', { value: 'adaptive', text: 'Adaptive words' }),
+      el('option', { value: 'adaptive', text: hsk.review ? 'Words' : test ? 'Adaptive' : 'Adaptive words' }),
       el('option', { value: 'sentence', text: 'Sentences' }),
-      el('option', { value: 'order', text: 'In order' }));
+      hsk.review ? null : el('option', { value: 'order', text: 'In order' }));
     mode.value = hsk.kind;
     const sentence = test && current.type === 'hskSentence';
     const position = test ? el('span', { class: 'muted small hsk-position' },
       el('span', { class: 'hsk-level', text: sentence ? current.itemLength + ' 字' : 'HSK ' + byWord[current.word].lv }),
       el('span', { text: sentence ? current.ws.length + ' words' : '#' + (current.index + 1) })) : null;
-    const info = test && hsk.kind !== 'order' ? el('button', { class: 'hsk-gain', text: current.gain.toFixed(2) + ' bits',
+    const info = test && hsk.review ? reviewInfo(current) : test && hsk.kind !== 'order' ? el('button', { class: 'hsk-gain', text: current.gain.toFixed(2) + ' bits',
       title: 'Expected information gain', onclick: () => toast(sentence
         ? 'Estimated uncertainty removed by checking ' + current.ws.length + ' distinct words. Repeated words count once.'
         : 'Estimated uncertainty removed by one answer. A higher number means a more informative question.') }) : null;
     return el('div', { class: 'hsk-header' },
       el('h1', { text: 'HSK vocab' }),
-      el('button', { class: 'plain hsk-mode' + (test ? '' : ' hsk-start'), text: test ? 'View' : 'Test',
-        onclick: () => test ? showHskList(current.index) : showHskTest(hsk.query.trim() ? hsk.matches[0] : null) }),
+      el('div', { class: 'hsk-tabs', role: 'group', 'aria-label': 'Vocabulary activity' },
+        test ? el('button', { class: 'plain hsk-mode', text: 'View', onclick: () => showHskList(current.index) }) : null,
+        el('button', { class: 'plain hsk-test' + (test ? '' : ' hsk-mode hsk-start'), text: 'Test',
+          title: 'Test your knowledge', 'aria-pressed': String(test && !hsk.review),
+          onclick: () => { if (!test || hsk.review) startHsk(false); } }),
+        el('button', { class: 'plain hsk-review-start', text: 'Review',
+          title: 'Practise the words most likely to benefit from review', 'aria-pressed': String(test && hsk.review),
+          onclick: () => { if (!hsk.review) startHsk(true); } })),
       find, position, mode, info,
       el('button', { class: 'plain hsk-models', text: 'Models', onclick: showModels }),
       el('button', { class: 'plain hsk-listen', text: 'Listen', 'aria-pressed': String(hsk.listening),
@@ -1420,6 +1454,7 @@
     hsk.last?.flush();
     if (anchor != null && !hsk.matches?.includes(anchor)) hsk.query = '';
     current = null; idle = 'hsk'; hsk.model = null;
+    hsk.review = false; hsk.kind = st.hskKind || 'adaptive';
     main.classList.add('hsk-list');
     main.classList.toggle('hsk-reverse', hsk.reverse);
     const search = el('input', { type: 'search', placeholder: 'Search', title: 'Search by word, pinyin, English or rank', 'aria-label': 'Find vocabulary',
@@ -1520,9 +1555,12 @@
     return chunks.length ? el('div', { class: 'hsk-hint' }, output, button) : null;
   }
 
-  function nextHskWord() {
+  function restHskPrompt() {
     if (current.type === 'hskSentence') hsk.skipped = [...hsk.skipped.slice(-15), current.sent.id];
     else hsk.recent = [...hsk.recent.slice(-7), current.word];
+  }
+  function nextHskWord() {
+    restHskPrompt();
     if (hsk.kind === 'order') {
       st.hskNext = hsk.list[(current.index + 1) % hsk.list.length].w;
       save();
@@ -1531,28 +1569,42 @@
     showHskTest(null, current.done);
   }
 
+  function hskSelection(task) {
+    const info = { mode: hsk.kind, bits: +task.gain.toFixed(5) };
+    if (task.review) {
+      info.mode = 'review';
+      info.review = { reason: task.review.reason, priority: +task.review.priority.toFixed(6) };
+    }
+    return info;
+  }
+
   function showHskTest(index, announce = false) {
     stopHskAudio();
     hsk.last?.flush();
     const list = hsk.list, part = hskSkill(), pinned = index != null;
     const model = hsk.model = predictors().at(Date.now(), hsk.kind === 'sentence' ? 'hskSentence' : undefined);
+    const review = hsk.review ? window.HanyuReview.plan(hsk.bank, model, part, K.w) : null;
     hsk.observer?.disconnect();
     hsk.rows.clear();
     idle = null;
     main.classList.remove('hsk-list', 'hsk-reverse');
     const notice = el('div', { class: 'hsk-notice', role: 'status' }, announce ? hsk.last.notice : null);
     if (hsk.kind === 'sentence') {
-      const item = model.bestSentence(part, hskAllowed, K.retired, hsk.skipped, pinned ? list[index].w : null);
+      const item = model.bestSentence(part, hskAllowed, K.retired, hsk.skipped, pinned ? list[index].w : null, review);
       if (!item) {
         showHskList(index);
         return toast(pinned ? 'No available 10–20 character sentence for this word.' : 'No fresh sentences available. Try words instead.');
       }
       const task = current = { hsk: true, type: 'hskSentence', part, sent: item.s, itemLength: item.length,
-        ws: item.ws, gain: item.gain, forecast: model.predict({ type: 'hskSentence', skill: part, ws: item.ws }), started: Date.now(), done: false };
+        ws: item.ws, gain: item.gain, review: review?.sentence(item.ws), forecast: model.predict({ type: 'hskSentence', skill: part, ws: item.ws }), started: Date.now(), done: false };
       return hskTranslation(task, notice);
     }
     if (index == null) index = hsk.kind === 'order' ? Math.max(0, list.findIndex(x => x.w === st.hskNext))
-      : model.bestWord(part, hskAllowed, hsk.recent)?.i ?? 0;
+      : model.bestWord(part, hskAllowed, hsk.recent, review)?.i;
+    if (index == null) {
+      showHskList();
+      return toast(review ? 'No words available to review.' : 'All words are excluded from tests.');
+    }
     const start = index;
     while (!hskAllowed(list[index].w)) {
       index = (index + 1) % list.length;
@@ -1564,7 +1616,7 @@
     const word = list[index], reverse = hsk.reverse;
     if (hsk.kind === 'order' && st.hskNext !== word.w) { st.hskNext = word.w; save(); }
     const type = hsk.listening ? 'hskListen' : reverse ? 'vocabWord' : 'vocabChoice';
-    const task = current = { hsk: true, index, word: word.w, type, part, pinned,
+    const task = current = { hsk: true, index, word: word.w, type, part, pinned, review: review?.word(word.w),
       forecast: model.predict({ type, skill: part, w: word.w }), before: hskPct(word.w, part),
       gain: model.score(word.w, part).gain, started: Date.now(), done: false, hintLetters: 0 };
     if (hsk.listening) return hskTranslation(task, notice);
@@ -1576,7 +1628,7 @@
       const before = task.before;
       if (hsk.kind === 'order') st.hskNext = list[(index + 1) % list.length].w;
       st.counter++;
-      const ev = recordVocabAnswer({ w: word.w, type, ans, mark: result, auto: result, picked, hsk: { level: word.lv, rank: index + 1, mode: hsk.kind, bits: +task.gain.toFixed(5) },
+      const ev = recordVocabAnswer({ w: word.w, type, ans, mark: result, auto: result, picked, hsk: { level: word.lv, rank: index + 1, ...hskSelection(task) },
         hint: task.hint, hintLetters: task.hintLetters, shown: reverse ? hskEnglish(word) : opts.map(x => x.w) },
         Date.now() - task.started);
       hsk.last = hskResult(ev, before);
@@ -1686,7 +1738,7 @@
         zhAnswer: chinese.value.trim(), enAnswer: english.value.trim(), ms: elapsed, plays: task.plays,
         verdict: correct ? 'right' : 'wrong', res: s ? {} : { l: T(correct, 'self') },
         hsk: { ...(s ? { length: task.itemLength } : { level: byWord[task.word].lv, rank: task.index + 1 }),
-          mode: hsk.kind, bits: +task.gain.toFixed(5) } });
+          ...hskSelection(task) } });
       hsk.last = s ? sentenceResult(ev, s) : hskResult(ev, before);
       nextHskWord();
     };
@@ -1801,7 +1853,7 @@
       if (!right) notice.hidden = correct;
     };
     refresh();
-    const review = el('details', { class: 'hsk-review' },
+    const review = el('details', { class: 'hsk-review' + (ev.hsk.review && !right ? ' hsk-correction' : '') },
       el('summary', null, mark, el('span', { class: 'zh', text: w }), ' ' + readings(w) + ' · ' + word.def),
       !right && ev.ans ? el('div', { text: (ev.picked ? 'You chose “' : 'You typed “') + ev.ans + '”' }) : null,
       ev.verdict === 'unchecked' ? el('div', { text: 'Possible alternative. No penalty.' }) : null,

@@ -190,20 +190,23 @@
       return result;
     }
 
-    function bestWord(d, allowed, skipped = []) {
+    // Test maximizes information. Review supplies a retention objective over the
+    // same eligible questions. Keep gain in bits independent of that choice.
+    function bestWord(d, allowed, skipped = [], review) {
       const rest = new Set([...recent[d].slice(-16), ...skipped.slice(-8)]);
-      let best, fallback;
+      let best, fallback, high = -1, backup = -1;
       for (const { w, i } of bank.entries.values()) {
         if (!allowed(w)) continue;
-        const gain = score(w, d).gain;
-        if (!fallback || gain > fallback.gain + 1e-12) fallback = { w, i, gain };
-        if (!rest.has(w) && (!best || gain > best.gain + 1e-12)) best = { w, i, gain };
+        const gain = score(w, d).gain, value = review ? review.word(w).priority : gain;
+        if (review && !value) continue;
+        if (value > backup + 1e-12) { fallback = { w, i, gain }; backup = value; }
+        if (!rest.has(w) && value > high + 1e-12) { best = { w, i, gain }; high = value; }
       }
       return best || fallback;
     }
-    function bestSentence(d, allowed, retired, skipped = [], required) {
+    function bestSentence(d, allowed, retired, skipped = [], required, review) {
       const rest = new Set(skipped.slice(-16));
-      let best;
+      let best, high = -1;
       for (const item of bank.items) {
         const { s, ws } = item;
         if (retired[s.id] || rest.has(s.id) || now - (used.get(String(s.id)) || 0) < 20 * 3600000) continue;
@@ -211,7 +214,9 @@
         // One independent self-assessment per distinct word. Repetition adds no extra bits.
         let gain = 0;
         for (const w of ws) gain += score(w, d).contextGain;
-        if (!best || gain > best.gain + 1e-12) best = { ...item, gain };
+        const value = review ? review.sentence(ws).priority : gain;
+        if (review && !value) continue;
+        if (value > high + 1e-12) { best = { ...item, gain }; high = value; }
       }
       return best;
     }
