@@ -2,12 +2,12 @@
 (function (root) {
   'use strict';
   const base = typeof module !== 'undefined' && module.exports ? require('./adaptive') : root.HanyuModel;
-  const { grid, channels, posterior, summarize } = base;
-  const names = ['Pooled', 'Memory · IDK', 'Memory · wrong', 'Lexical', 'Session'];
+  const { grid, channels, posterior } = base;
+  const names = ['Profile', 'Memory · IDK', 'Memory · wrong', 'Lexical', 'Session'];
   // The three memory estimates are identical for an untested word. Give the
   // shared prior, lexical regression and session regression one third each.
   const startingWeights = [1/9, 1/9, 1/9, 1/3, 1/3];
-  const WIDTH = 96, DAY = 86400000, BREAK = 30 * 60000, VERSION = 2;
+  const WIDTH = 96, DAY = 86400000, BREAK = 30 * 60000, VERSION = 3;
   const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
   const sigmoid = z => 1 / (1 + Math.exp(-z));
   const round = x => Math.round(x * 1e6) / 1e6;
@@ -38,19 +38,27 @@
   const hidden = Array.from({length:10}, (_, j) =>
     Array.from({length:WIDTH}, (_, k) => Math.sin((j+3)*(k+11)*13.191 + j*.7)*.53));
   function regression() {
-    const beta = vector(WIDTH), variance = vector(WIDTH,.17);
+    const prior = .17, beta = vector(WIDTH), variance = vector(WIDTH,prior);
+    const characters = new Map();
     // Rely more on the separate level intercepts than on a shared bias.
     variance[0] = .1;
-    function project(f, offset) {
+    function project(f, offset, chars) {
       let z = offset, v = 0;
       for (let i=0; i<f.length; i++) {
         z += f[i]*beta[i];
         v += f[i]*f[i]*variance[i];
       }
+      // Sparse character coefficients share evidence across compounds.
+      // Unit-length encoding gives short and long words equal prior variance.
+      for (const c of chars) {
+        const b = characters.get(c);
+        z += (b?.mean ?? 0)/Math.sqrt(chars.length);
+        v += (b?.variance ?? prior)/chars.length;
+      }
       return { z, v };
     }
-    function learn(f, offset, kernel, y, weight) {
-      const {z, v} = project(f, offset);
+    function learn(f, offset, chars, kernel, y, weight) {
+      const {z, v} = project(f, offset, chars);
       const theta = sigmoid(z), slope = 1 - kernel.guess - kernel.slip;
       const p = kernel.guess + slope * theta, derivative = slope*theta*(1-theta);
       const scale = derivative / (p*(1-p)/weight + v*derivative*derivative);
@@ -59,9 +67,16 @@
         beta[i] += h*scale*(y-p);
         variance[i] = Math.max(.0005, variance[i] - h*h*scale*derivative);
       }
+      for (const c of chars) {
+        const b = characters.get(c) || { mean:0, variance:prior };
+        const h = b.variance/Math.sqrt(chars.length);
+        b.mean += h*scale*(y-p);
+        b.variance = Math.max(.0005,b.variance - h*h*scale*derivative);
+        characters.set(c,b);
+      }
     }
-    function distribution(f, offset) {
-      const {z, v} = project(f, offset), sd = Math.sqrt(v);
+    function distribution(f, offset, chars) {
+      const {z, v} = project(f, offset, chars), sd = Math.sqrt(v);
       const mass = vector(grid.length);
       let total = 0;
       for (let k=-6; k<=6; k++) {
@@ -90,10 +105,10 @@
   };
   const kind = e => e.k === 'read' ? 'passage' : e.type;
   const targets = e => e.type === 'hskSentence' ? e.ws : [e.w || e.rid || kind(e)];
-  function kernelFor(e,d) {
+  function kernelFor(e,d,choice) {
     if (e.type === 'hskSentence') return channels.context;
     if (e.k === 'read' || ['gap','read'].includes(e.type)) return channels.four;
-    if (e.type === 'vocabChoice') return channels.m;
+    if (e.type === 'vocabChoice') return choice;
     return d === 'l' ? channels.l : d === 'r' ? channels.r : channels.typed;
   }
   function outcomes(e, corrected = false) {
@@ -160,6 +175,7 @@
   // device-specific, but evidence about a word follows the learner across devices.
   function train(bank, events, now = Date.now(), device = '', opened = now) {
     const groups = { m: component(), r: component(), l: component(), other: component() };
+    let unknownChoices = 0, wrongChoices = 0, choice = base.choiceChannel(0,0);
     const seen = new Map(), auxiliary = new Map(), tested = new Map(), tags = new Map(), sessions = new Map();
     const log = events.slice(events.findLastIndex(e=>e.k==='reset')+1);
     const undone = new Set(log.filter(e=>e.k==='undo').map(e=>e.ref));
@@ -204,11 +220,12 @@
         for (let j=0;j<width;j++) activation += layer[j]*context[j];
         context.push(.6*Math.tanh(activation));
       }
-      const offset = x && d!=='other' ? base.initialLogOdds(x,bank.level,d) : 0;
+      // The regressions predict directly, with no latent item residual.
+      const offset = x && d!=='other' ? 1.15*(bank.level-x.level) - (d==='r' ? .85 : d==='l' ? .45 : 0) : 0;
       // Permit a learner to know nearly all of one level and little of the
       // next. A single shared slope cannot express a sharp boundary.
       const levels = [1,2,3,4,5,6].map(level => x?.level===level ? 2.5 : 0);
-      return { lex:lex.concat(levels), context:context.concat(levels), offset };
+      return { lex:lex.concat(levels), context:context.concat(levels), offset, chars:x?.chars || [] };
     }
 
     function encounter(w,t) {
@@ -229,10 +246,14 @@
         const d = f?.skill || taskSkill(e), group = groups[d], type = kind(e);
         const ws = targets(e);
         const marks = outcomes(e, fixed.has(e.id));
-        const kernel = kernelFor(e,d);
+        const kernel = kernelFor(e,d,choice);
+        if (e.type==='vocabChoice' && (marks[0]==='idk' || marks[0]==='wrong')) {
+          if (marks[0]==='idk') unknownChoices++; else wrongChoices++;
+          choice = base.choiceChannel(unknownChoices,wrongChoices);
+        }
         const time = f?.at || Math.max(state.start,t-Math.min(e.ms||0,5*60000));
         const elapsedMs = f?.sessionMs ?? Math.max(0,time-state.start);
-        if (f?.version===1 || f?.version===VERSION) {
+        if (f?.version>=1 && f.version<=VERSION) {
           const result = surprise(f, marks);
           if (result) {
             group.history.push({ id:e.id, t:e.t, type, marks, f, bits:result.bits, corrected:fixed.has(e.id) });
@@ -259,8 +280,8 @@
           const weight = (e.hint ? .35 : 1)*(slow ? .7 : 1);
           // Each sentence supplies correlated observations of shared coefficients.
           const precision = weight / Math.sqrt(ws.length);
-          group.lex.learn(x.lex, x.offset, kernel, Number(ok), precision);
-          group.context.learn(x.context, x.offset, kernel, Number(ok), precision);
+          group.lex.learn(x.lex, x.offset, x.chars, kernel, Number(ok), precision);
+          group.context.learn(x.context, x.offset, x.chars, kernel, Number(ok), precision);
           if (!group.memories.has(w)) group.memories.set(w,memory());
           practice(group.memories.get(w), t, mark, kernel, weight, slow, !!e.hint, e.tz??-480);
           const rate = group.tasks.get(type) || [1,2];
@@ -295,46 +316,49 @@
         {start:previous && previous.last>=opened && t-previous.last>BREAK ? t : opened, launch:opened, count:0,accuracy:0,speed:0};
       const sessionMs = Math.max(0,t-state.start);
       const tz = new Date(t).getTimezoneOffset();
-      function combine(w,d,pool,type = format || ({m:'vocabChoice',r:'vocabWord',l:'hskListen'})[d]) {
+      // The profile estimates knowledge. Competing models forecast performance
+      // on a particular prompt, including temporary session and format effects.
+      const cache = new WeakMap();
+      function forecasts(w,d,pool,type = format || ({m:'vocabChoice',r:'vocabWord',l:'hskListen'})[d]) {
+        const saved = cache.get(pool);
+        if (saved && saved.type === type) return saved.means;
         const group = groups[d], trace = group.memories.get(w);
         const x = inputs(d,w,t,state,tz,sessionMs,type);
         const distributions = [pool.mass, faded(trace,t,pool,.35), faded(trace,t,pool,-.35),
-          group.lex.distribution(x.lex,x.offset),group.context.distribution(x.context,x.offset)];
-        const mass = vector(grid.length);
-        for (let k=0;k<distributions.length;k++) {
-          for (let j=0;j<mass.length;j++) mass[j] += group.weights[k]*distributions[k][j];
-        }
-        const result = summarize(mass, d==='other'?'m':d, pool.n, pool.prior);
-        result.means = distributions.map(mean);
-        return result;
+          group.lex.distribution(x.lex,x.offset,x.chars),group.context.distribution(x.context,x.offset,x.chars)];
+        const means = distributions.map(mean);
+        cache.set(pool,{type,means});
+        return means;
       }
-      const fit = base.fit(bank,events,t,combine);
+      const fit = base.fit(bank,events,t);
+      function performance(w,d) {
+        const means = forecasts(w,d,fit.score(w,d));
+        return means.reduce((p,m,i) => p+m*groups[d].weights[i],0);
+      }
       function predict(e) {
-        const skill = taskSkill(e), g = groups[skill], type = kind(e), kernel = kernelFor(e,skill);
+        const skill = taskSkill(e), g = groups[skill], type = kind(e), kernel = kernelFor(e,skill,choice);
         const ws = targets(e);
         const p = names.map(()=>[]), lagMs = [], wordLagMs = [];
         for (const w of ws) {
-          let result;
-          if (skill!=='other' && bank.entries.has(w)) result = fit.score(w,skill);
-          else {
-            const counts = g.tasks.get(type) || [1,2];
-            result = combine(w,skill,posterior(counts[0]/counts[1],null,'m'),type);
-          }
-          for (let i=0;i<p.length;i++) p[i].push(round(kernel.guess+(1-kernel.guess-kernel.slip)*result.means[i]));
+          const counts = g.tasks.get(type) || [1,2];
+          const pool = skill!=='other' && bank.entries.has(w)
+            ? fit.score(w,skill) : posterior(counts[0]/counts[1],null,'m');
+          const means = forecasts(w,skill,pool,type);
+          for (let i=0;i<p.length;i++) p[i].push(round(kernel.guess+(1-kernel.guess-kernel.slip)*means[i]));
           lagMs.push(elapsed(t,g.memories.get(w)?.last));
           wordLagMs.push(elapsed(t,tested.get(w)));
         }
         const weights = g.weights.slice(0,-1).map(round);
         weights.push(round(1-sum(weights)));
         return { version:VERSION, skill, at:t, opened, sessionMs, sinceOpenMs:Math.max(0,t-opened),
-          lagMs, wordLagMs, weights, p, abstain:round(g.unknown/(g.unknown+g.wrong)) };
+          lagMs, wordLagMs, weights, p, abstain:round(kernel.abstain ?? g.unknown/(g.unknown+g.wrong)) };
       }
-      return { ...fit, groups, predict, sessionMs, at:t };
+      return { ...fit, groups, predict, performance, sessionMs, at:t };
     }
     return { at, groups };
   }
 
-  const api = { train, names, stamp, surprise, outcomes, taskSkill };
+  const api = { train, names, stamp, surprise, outcomes, taskSkill, version:VERSION };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.HanyuForecast = api;
 })(globalThis);

@@ -46,7 +46,7 @@
       const personal = record?.want > 0 || bank.lessons.get(w) <= now;
       const studied = !!(g.m.memories.has(w) || g.r.memories.has(w) || g.l.memories.has(w)
         || record?.started || record?.intro || record?.parts?.m?.wrong || record?.mark === 'unknown');
-      const p = model.score(w,skill).p;
+      const p = model.performance(w,skill);
       const { retrieval, feedback, due } = project(trace?.attempts || []);
       const lapse = trace && trace.lastMark !== 'right';
       const gap = trace ? now - trace.last : Infinity;
