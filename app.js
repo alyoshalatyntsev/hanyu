@@ -1,7 +1,7 @@
 (function () {
   'use strict';
   const D = window.DATA, F = window.FSRS;
-  const RELEASE = 48;         // shown in the menu; goes up with the cache name in sw.js
+  const RELEASE = 49;         // shown in the menu; goes up with the cache name in sw.js
   const SENT_REST = 20 * 3600000;      // a sentence is not shown again within this time
   const TARGET_R = 0.85;      // aim to remember about 85% at the moment of review
   const DUE_THRESHOLD = 15;   // nothing new while this many parts are below target
@@ -1202,12 +1202,19 @@
     }
   }
 
-  function hskExamples(word) {
+  function hskExamples(word, meaning) {
     const examples = sentsOf(word.w).map(([id]) => S[id]).filter(Boolean);
     const cell = el('div', { class: 'hsk-examples' });
-    if (!examples.length) return cell;
+    const toggle = () => {
+      if (hsk.expanded.has(word.w)) hsk.expanded.delete(word.w);
+      else hsk.expanded.add(word.w);
+      draw();
+    };
+    if (meaning) meaning.addEventListener('click', toggle);
     const draw = () => {
       const open = hsk.expanded.has(word.w);
+      meaning?.setAttribute('aria-expanded', String(open));
+      if (!examples.length) return;
       const lines = examples.slice(0, open ? examples.length : 1).map(s => {
         const zh = el('div', { class: 'zh', lang: 'zh-CN' },
           s.t.map(t => t.w === word.w ? el('b', { text: t.w }) : t.w));
@@ -1223,9 +1230,7 @@
         text: open ? '−' : examples.length === 1 ? '…' : '+' + (examples.length - 1),
         'aria-label': (open ? 'Collapse examples for ' : 'Show all examples and sources for ') + word.w,
         onclick: () => {
-          if (open) hsk.expanded.delete(word.w);
-          else hsk.expanded.add(word.w);
-          draw();
+          toggle();
           cell.lastChild.focus({ preventScroll: true });
         } });
       cell.classList.toggle('open', open);
@@ -1241,14 +1246,14 @@
       const box = e.currentTarget.getBoundingClientRect();
       wordMenu(w, null, box.left, box.bottom);
     });
-    const zh = el('div', { class: 'hsk-zh' }, hanzi, ' ', el('span', { class: 'hsk-pinyin', text: readings(w) }));
-    const en = el('div', { class: 'hsk-en', text: word.def });
+    const zh = el('div', { class: 'hsk-zh' }, hanzi, ' ', el('span', { class: 'hsk-pinyin', text: readings(w), title: readings(w) }));
+    const en = el('button', { class: 'hsk-en', text: word.def, title: word.def });
     const rank = el('button', { class: 'hsk-rank', text: index + 1, title: 'HSK ' + word.lv + ' · Test from here',
       'aria-label': 'Test from ' + w, onclick: () => showHskTest(index) });
     const row = el('li', { class: 'hsk-row', 'data-word': w, 'data-index': index },
       el('div', { class: 'hsk-meta' }, rank, el('span', { class: 'hsk-level', text: 'HSK ' + word.lv })),
       el('div', { class: 'hsk-terms' }, hsk.reverse ? [en, zh] : [zh, en]),
-      hskExamples(word), el('span', { class: 'hsk-score' }));
+      hskExamples(word, en), el('span', { class: 'hsk-score' }));
     hsk.rows.set(w, row);
     return row;
   }

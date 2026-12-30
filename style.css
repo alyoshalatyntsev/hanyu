@@ -287,15 +287,17 @@ button.vlink:hover { color: var(--fg); }
 }
 .hsk-find input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 main.hsk-list {
-  --terms: 1.15fr 1.65fr;
-  max-width: 1032px; padding-top: 0;
+  --zh-width: minmax(0, 1fr);
+  --en-width: minmax(0, 2.2fr);
+  --terms: var(--zh-width) var(--en-width);
+  max-width: 1372px; padding-top: 0;
 }
-main.hsk-list.hsk-reverse { --terms: 1.65fr 1.15fr; }
+main.hsk-list.hsk-reverse { --terms: var(--en-width) var(--zh-width); }
 .hsk-words { padding: 0; margin: 0; list-style: none; }
 .hsk-list button[hidden] { display: none; }
 .hsk-columns, .hsk-row {
   display: grid; grid-template-columns: 35px 41px var(--terms) minmax(0, 3.2fr) 52px;
-  align-items: center; gap: 0 10px; padding: 3px 8px; overflow-wrap: anywhere;
+  align-items: center; gap: 0 10px; padding: 0 8px; overflow-wrap: anywhere;
 }
 .hsk-columns {
   position: sticky; top: 60px; z-index: 1; color: var(--muted); font-size: 12px;
@@ -311,7 +313,7 @@ main.hsk-list.hsk-reverse { --terms: 1.65fr 1.15fr; }
 }
 .hsk-row {
   background: var(--tint);
-  font-size: 14px; line-height: 1.3; margin-bottom: 1px; scroll-margin-top: 85px;
+  font-size: 13px; line-height: 18px; margin-bottom: 1px; scroll-margin-top: 79px;
 }
 .hsk-row.estimated {
   background: color-mix(in oklab, var(--tint) 34%, var(--bg));
@@ -319,9 +321,10 @@ main.hsk-list.hsk-reverse { --terms: 1.65fr 1.15fr; }
 }
 .hsk-terms, .hsk-meta { display: contents; }
 .hsk-meta .hsk-level { white-space: nowrap; font-size: 12px; opacity: .76; }
-.hsk-rank, .hsk-hanzi, .hsk-more {
+.hsk-rank, .hsk-hanzi, .hsk-more, button.hsk-en {
   background: none; border: 0; padding: 0; font: inherit; color: inherit; cursor: pointer;
 }
+button.hsk-en { text-align: left; }
 .hsk-rank { min-height: 22px; font-size: 12px; white-space: nowrap; text-align: left; color: var(--muted); text-decoration: underline dotted; text-underline-offset: 3px; }
 .hsk-hanzi { font: 18px/1.2 var(--zh); text-align: left; }
 .hsk-pinyin { font-size: 13px; opacity: .8; }
@@ -352,6 +355,20 @@ main > .hsk-examples { margin: 10px 0; }
 .hsk-hint button.hint { font-size: 14px; margin: 0 0 0 auto; padding: 5px 2px 5px 16px; }
 .hsk-hint button:disabled { text-decoration: none; opacity: .5; }
 #menu { z-index: 20; }
+@media (min-width: 761px) {
+  .hsk-header:has(.hsk-find) { max-width: 1248px; padding-inline: 7px; }
+  .hsk-row:hover { outline: 1px solid color-mix(in oklab, currentColor 32%, transparent); outline-offset: -1px; }
+  .hsk-row .hsk-rank, .hsk-row .hsk-more { min-height: 18px; }
+  .hsk-row .hsk-hanzi { flex: none; font-size: 16px; line-height: 18px; }
+  .hsk-row .hsk-zh { display: flex; align-items: center; gap: 5px; }
+  .hsk-row .hsk-pinyin { font-size: 12px; }
+  .hsk-row .hsk-example .zh { font-size: 14px; }
+  .hsk-terms:not(:has([aria-expanded=true])) :is(.hsk-en, .hsk-pinyin) {
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .hsk-row:has(.hsk-en[aria-expanded=true]) { padding-block: 4px; }
+  .hsk-row .hsk-en:hover { color: var(--accent); }
+}
 @media (max-width: 760px) {
   .hsk-page header { grid-template-columns: 52px minmax(0, 1fr) 34px; padding: 4px 7px; }
   .hsk-page #menuBtn { padding: 2px 4px; }
@@ -366,14 +383,15 @@ main > .hsk-examples { margin: 10px 0; }
   .hsk-columns { display: none; }
   .hsk-row {
     grid-template-columns: 34px minmax(0, 1fr) 42px; gap: 0 5px; padding: 2px 5px;
-    scroll-margin-top: 94px;
+    font-size: 14px; line-height: 1.3; scroll-margin-top: 94px;
   }
   .hsk-meta { display: grid; grid-row: 1 / 3; align-self: start; }
   .hsk-meta .hsk-level { font-size: 11px; }
   .hsk-meta .hsk-rank { min-height: 18px; }
   .hsk-terms, .hsk-terms > div { display: inline; }
+  .hsk-terms .hsk-en { display: contents; }
   .hsk-terms .hsk-zh { display: inline-block; }
-  .hsk-terms > div + div::before { content: ' · '; opacity: .5; }
+  .hsk-terms > * + *::before { content: ' · '; opacity: .5; }
   .hsk-score { grid-column: 3; grid-row: 1; }
   .hsk-row .hsk-examples { grid-column: 2 / -1; line-height: 1.35; font-size: 12px; }
   .hsk-row .hsk-examples:empty { display: none; }
