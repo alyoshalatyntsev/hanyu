@@ -1,7 +1,7 @@
 (function () {
   'use strict';
   const D = window.DATA, F = window.FSRS;
-  const RELEASE = 47;         // shown in the menu; goes up with the cache name in sw.js
+  const RELEASE = 48;         // shown in the menu; goes up with the cache name in sw.js
   const SENT_REST = 20 * 3600000;      // a sentence is not shown again within this time
   const TARGET_R = 0.85;      // aim to remember about 85% at the moment of review
   const DUE_THRESHOLD = 15;   // nothing new while this many parts are below target
@@ -37,12 +37,18 @@
     if (!s.dev) s.dev = Math.random().toString(36).slice(2, 8);       // this device's name in the shared record
     return s;
   }
-  function save() { localStorage.setItem(KEY, JSON.stringify(st)); }
+  function save() {
+    try { localStorage.setItem(KEY, JSON.stringify(st)); }
+    catch (e) { toast('Could not save practice settings on this device.'); }
+  }
   let events = [];
   const TAIL = 'hanyu-tail';
   let tail = [];
   try { tail = JSON.parse(localStorage.getItem(TAIL)) || []; } catch (e) { tail = []; }
-  const saveTail = () => localStorage.setItem(TAIL, JSON.stringify(tail));
+  const saveTail = () => {
+    try { localStorage.setItem(TAIL, JSON.stringify(tail)); return true; }
+    catch (e) { return false; }
+  };
   const byTime = (a, b) => (a.t < b.t ? -1 : a.t > b.t ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   let dbp = null;
   function db() {
@@ -69,12 +75,17 @@
   function persist(list) {     // whatever the database has not confirmed stays in the tail
     const ids = new Set(list.map(e => e.id));
     list.forEach(e => { if (!tail.some(x => x.id === e.id)) tail.push(e); });
-    saveTail();
-    return dbPut(list).then(() => { tail = tail.filter(e => !ids.has(e.id)); saveTail(); }).catch(() => {});
+    const backedUp = saveTail();
+    return dbPut(list).then(() => {
+      tail = tail.filter(e => !ids.has(e.id)); saveTail();
+      return true;
+    }).catch(() => backedUp);
   }
   async function loadEvents() {
     let stored = [];
     try { stored = await dbAll(); } catch (e) { stored = []; }
+    // If the database was cleared or unavailable, merge the remote logs before any upload.
+    if (!stored.length) { st.sync.seen = {}; st.sync.pushed = {}; }
     const have = new Set(stored.map(e => e.id)), extra = [];
     (st.events || []).forEach((e, i) => { if (!e.id) e.id = st.dev + '-m' + i; });       // from the release that kept events in localStorage
     (st.events || []).concat(tail).forEach(e => { if (!have.has(e.id)) { have.add(e.id); extra.push(e); } });
@@ -254,12 +265,20 @@
     if (idle === 'lessons') refreshLessonScores();
     if (idle === 'hsk') refreshHskScores();
   }
+  // Practice and /vocab/ can be open in separate tabs with the same device and sequence number.
+  const logSession = Math.random().toString(36).slice(2, 11);
   function log(ev) {
-    ev.t = new Date().toISOString(); ev.id = st.dev + '-' + (++st.seq); ev.dev = st.dev; ev.tz = new Date().getTimezoneOffset();
+    ev.t = new Date().toISOString(); ev.id = st.dev + '-' + (++st.seq) + '-' + logSession; ev.dev = st.dev; ev.tz = new Date().getTimezoneOffset();
     events.push(ev); apply(ev); save();
     if (idle === 'lessons' && ev.k === 'mark') refreshLessonScores();
     if (idle === 'hsk' && ev.k === 'mark') refreshHskScores(hsk.rows.values(), ev.w);
-    persist([ev]); syncSoon();
+    persist([ev]).then(saved => {
+      if (ev.hsk && current?.receipt?.id === ev.id) {
+        current.receipt.local = saved;
+        updateHskReceipt();
+      } else if (!saved) toast('Could not save this action on the device.');
+    });
+    syncSoon();
     return ev;
   }
   // lists you gave me, built into the data file: applied once, as marks
@@ -298,7 +317,7 @@
         const remote = {};
         tree.tree.forEach(f => { if (f.type === 'blob' && /^log\/[^/]+\/[\d-]+\.jsonl$/.test(f.path)) remote[f.path] = f.sha; });
         // read files that changed since last time
-        const have = new Set(events.map(e => e.id)), fresh = [];
+        const have = new Set(events.map(e => e.id)), fresh = [], seen = {};
         for (const path of Object.keys(remote)) {
           if (st.sync.seen[path] === remote[path]) continue;
           const text = await gh('GET', 'contents/' + encPath(path), { raw: true });
@@ -306,14 +325,15 @@
             if (!line.trim()) return;
             try { const e = JSON.parse(line); if (e.id && e.t && !have.has(e.id)) { have.add(e.id); fresh.push(e); } } catch (x) { /* skip a damaged line */ }
           });
-          st.sync.seen[path] = remote[path];
+          seen[path] = remote[path];
         }
         if (fresh.length) {
           events = events.concat(fresh).sort(byTime);
-          await persist(fresh);
+          if (await persist(fresh)) Object.assign(st.sync.seen, seen);
+          else toast('Could not save downloaded history on this device.');
           rebuild();
           onMerged();
-        }
+        } else Object.assign(st.sync.seen, seen);
         // write this device's own events, one file per month
         const mine = {};
         events.forEach(e => { if (e.id.startsWith(st.dev + '-')) (mine[e.t.slice(0, 7)] = mine[e.t.slice(0, 7)] || []).push(e); });
@@ -325,6 +345,10 @@
           const out = await gh('PUT', 'contents/' + encPath(path), { body });
           st.sync.seen[path] = out.content.sha;
           st.sync.pushed[month] = mine[month].length;
+          if (current?.receipt && mine[month].some(e => e.id === current.receipt.id)) {
+            current.receipt.synced = true;
+            updateHskReceipt();
+          }
         }
         st.sync.devices = new Set(Object.keys(remote).map(p => p.split('/')[1]).concat(Object.keys(mine).length ? [st.dev] : [])).size;
         st.sync.last = new Date().toISOString(); st.sync.err = null;
@@ -337,7 +361,11 @@
     })();
     return syncing;
   }
-  function syncSoon() { if (!canSync()) return; clearTimeout(syncTimer); syncTimer = setTimeout(sync, 20000); }
+  // Keep the first deadline even if new answers arrive every few seconds.
+  function syncSoon() {
+    if (!canSync() || syncTimer) return;
+    syncTimer = setTimeout(() => { syncTimer = null; sync(); }, 20000);
+  }
   if (canSync()) {
     setInterval(() => { if (document.visibilityState === 'visible') sync(); }, 300000);
     document.addEventListener('visibilitychange', () => { sync(); });
@@ -1033,10 +1061,11 @@
     const before = rec(w), first = before.stage === 'none' && !before.started;
     const ok = r.mark === 'right' || r.mark === 'hard', unsure = r.mark === 'unsure';
     const res = unsure ? {} : ok ? RIGHT_RES[type]() : { [TASK[type].part]: T(false, type === 'vocabChoice' ? 'choice' : 'typed') };
-    return log({ k: 'ans', w, type, part: unsure ? undefined : TASK[type].part, reason: first ? 'findout' : null,
+    return log({ k: 'ans', w, type, ...(!unsure ? { part: TASK[type].part } : {}), reason: first ? 'findout' : null,
       sid: null, verdict: unsure ? 'unchecked' : ok ? 'right' : 'wrong', res, ans: r.ans,
-      shown: r.shown ?? (r.dir === 'zh' ? w : (r.lesson?.en || byWord[w].short)), picked: r.picked,
-      hint: !!r.hint, hintLetters: r.hintLetters, auto: r.auto, fixed: r.mark !== r.auto && !(r.mark === 'hard' && r.auto === 'right'),
+      shown: r.shown ?? (r.dir === 'zh' ? w : (r.lesson?.en || byWord[w].short)),
+      ...(r.hsk ? { hsk: r.hsk, picked: r.picked ?? null, hintLetters: r.hintLetters } : {}),
+      hint: !!r.hint, auto: r.auto, fixed: r.mark !== r.auto && !(r.mark === 'hard' && r.auto === 'right'),
       hard: r.mark === 'hard', idk: r.auto === 'idk' && !ok, ms, prior: !before.intro && first && !r.hint,
       p: +pRight(w, type, new Date()).toFixed(3), vt: true });
   }
@@ -1132,9 +1161,11 @@
     };
     return el('div', { class: 'hsk-header' },
       el('h1', { text: 'HSK vocab' }),
-      el('button', { class: 'plain hsk-mode', text: test ? 'View' : 'Test',
+      el('button', { class: 'plain hsk-mode' + (test ? '' : ' hsk-start'), text: test ? 'View' : 'Test',
         onclick: () => test ? showHskList(current.index) : showHskTest() }), find,
-      test ? el('span', { class: 'muted small hsk-position', text: (current.index + 1) + ' / ' + hsk.list.length }) : null,
+      test ? el('span', { class: 'muted small hsk-position' },
+        el('span', { class: 'hsk-level', text: 'HSK ' + byWord[current.word].lv }),
+        el('span', { text: (current.index + 1) + ' / ' + hsk.list.length })) : null,
       el('button', { class: 'plain hsk-dir', text: hsk.reverse ? 'EN → 中文' : '中文 → EN',
         title: 'Reverse translation direction', onclick: flip }));
   }
@@ -1215,7 +1246,8 @@
     const rank = el('button', { class: 'hsk-rank', text: index + 1, title: 'HSK ' + word.lv + ' · Test from here',
       'aria-label': 'Test from ' + w, onclick: () => showHskTest(index) });
     const row = el('li', { class: 'hsk-row', 'data-word': w, 'data-index': index },
-      rank, el('div', { class: 'hsk-terms' }, hsk.reverse ? [en, zh] : [zh, en]),
+      el('div', { class: 'hsk-meta' }, rank, el('span', { class: 'hsk-level', text: 'HSK ' + word.lv })),
+      el('div', { class: 'hsk-terms' }, hsk.reverse ? [en, zh] : [zh, en]),
       hskExamples(word), el('span', { class: 'hsk-score' }));
     hsk.rows.set(w, row);
     return row;
@@ -1233,7 +1265,7 @@
     const more = el('button', { class: 'vlink', text: 'Show more', onclick: () => append() });
     const zh = el('span', { class: 'hsk-zh', text: '中文' }), en = el('span', { class: 'hsk-en', text: 'English' });
     const header = hskHeader(false, el('div', { class: 'hsk-find' }, search, count));
-    const columns = el('div', { class: 'hsk-columns' }, el('span', { title: 'Frequency rank', text: '#' }),
+    const columns = el('div', { class: 'hsk-columns' }, el('span', { title: 'Frequency rank', text: '#' }), el('span', { text: 'Level' }),
       hsk.reverse ? [en, zh] : [zh, en], el('span', { class: 'hsk-example-label', text: 'Examples' }),
       el('span', { text: hsk.reverse ? 'Recall' : 'Meaning' }));
     const empty = el('p', { class: 'muted small', text: 'No matching words.' });
@@ -1354,7 +1386,7 @@
       task.done = true;
       st.hskNext = list[(index + 1) % list.length].w;
       st.counter++;
-      const ev = recordVocabAnswer({ w: word.w, type, ans, mark: result, auto: result, picked,
+      const ev = recordVocabAnswer({ w: word.w, type, ans, mark: result, auto: result, picked, hsk: { level: word.lv, rank: index + 1 },
         hint: task.hint, hintLetters: task.hintLetters, shown: reverse ? hskEnglish(word) : opts.map(x => x.w) },
         Date.now() - task.started);
       showHskResult(ev);
@@ -1389,13 +1421,23 @@
     }
   }
 
+  function updateHskReceipt() {
+    const receipt = current?.receipt;
+    if (!receipt) return;
+    receipt.label.classList.toggle('save-error', !receipt.synced && receipt.local === false);
+    receipt.label.textContent = receipt.synced ? 'Synced' : receipt.local === false ? 'Not saved on device'
+      : receipt.local ? 'Saved on device' : 'Saving…';
+  }
+
   function showHskResult(ev) {
     const word = byWord[ev.w], right = ev.verdict === 'right', unsure = ev.verdict === 'unchecked';
     const label = ev.idk ? 'Here it is' : unsure ? 'Not checked' : right ? 'Right' : 'Wrong';
     const feedback = feedbackBits(() => ({ w: word.w, type: ev.type, ans: ev.ans }));
     const next = () => { feedback.flush(); nextHskWord(); };
+    current.receipt = { id: ev.id, label: el('span', { class: 'hsk-receipt' }) };
+    updateHskReceipt();
     renderScreen(hskHeader(true), [
-      el('div', { class: 'verdict ' + ev.verdict, role: 'status' }, label,
+      el('div', { class: 'verdict ' + ev.verdict, role: 'status' }, current.receipt.label, label,
         !right && ev.ans ? el('div', { class: 'vline', text: (ev.picked ? 'You chose “' : 'You typed “') + ev.ans + '”' }) : null),
       wordCard(word.w, right ? 'right' : unsure ? 'unchecked' : 'missed', ev, true),
       word.s.length ? hskExamples(word) : null,

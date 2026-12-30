@@ -273,6 +273,11 @@ button.vlink:hover { color: var(--fg); }
 .hsk-header h1 { font-size: 17px; color: var(--fg); margin: 0; }
 .hsk-header button { min-height: 30px; font-size: 14px; padding: 3px 10px; border-radius: 6px; }
 .hsk-header .hsk-mode { background: var(--fg); border-color: var(--fg); color: white; min-width: 52px; }
+.hsk-header .hsk-start { min-width: 132px; min-height: 50px; font-size: 22px; font-weight: 600; border-radius: 8px; }
+.hsk-position { display: flex; gap: 12px; align-items: center; white-space: nowrap; }
+.hsk-position .hsk-level { font-size: 14px; color: var(--fg); }
+.hsk-receipt { float: right; padding-top: 3px; font-size: 12px; font-weight: 400; color: var(--unk); }
+.hsk-receipt.save-error { color: var(--bad); font-weight: 600; }
 .hsk-header button:disabled { opacity: .4; }
 .hsk-header .hsk-dir { margin-left: auto; }
 .hsk-find { display: flex; align-items: center; gap: 10px; flex: 1; }
@@ -289,11 +294,11 @@ main.hsk-list.hsk-reverse { --terms: 1.65fr 1.15fr; }
 .hsk-words { padding: 0; margin: 0; list-style: none; }
 .hsk-list button[hidden] { display: none; }
 .hsk-columns, .hsk-row {
-  display: grid; grid-template-columns: 35px var(--terms) minmax(0, 3.2fr) 52px;
+  display: grid; grid-template-columns: 35px 41px var(--terms) minmax(0, 3.2fr) 52px;
   align-items: center; gap: 0 10px; padding: 3px 8px; overflow-wrap: anywhere;
 }
 .hsk-columns {
-  position: sticky; top: 40px; z-index: 1; color: var(--muted); font-size: 12px;
+  position: sticky; top: 60px; z-index: 1; color: var(--muted); font-size: 12px;
   background: var(--bg); border-bottom: 1px solid var(--line);
 }
 .hsk-columns span:last-child, .hsk-score { text-align: right; }
@@ -306,13 +311,14 @@ main.hsk-list.hsk-reverse { --terms: 1.65fr 1.15fr; }
 }
 .hsk-row {
   background: var(--tint);
-  font-size: 14px; line-height: 1.3; margin-bottom: 1px; scroll-margin-top: 65px;
+  font-size: 14px; line-height: 1.3; margin-bottom: 1px; scroll-margin-top: 85px;
 }
 .hsk-row.estimated {
   background: color-mix(in oklab, var(--tint) 34%, var(--bg));
   color: color-mix(in oklab, var(--ink) 32%, var(--fg));
 }
-.hsk-terms { display: contents; }
+.hsk-terms, .hsk-meta { display: contents; }
+.hsk-meta .hsk-level { white-space: nowrap; font-size: 12px; opacity: .76; }
 .hsk-rank, .hsk-hanzi, .hsk-more {
   background: none; border: 0; padding: 0; font: inherit; color: inherit; cursor: pointer;
 }
@@ -352,15 +358,19 @@ main > .hsk-examples { margin: 10px 0; }
   .hsk-header { flex-wrap: wrap; gap: 5px 8px; }
   .hsk-header h1 { font-size: 16px; }
   .hsk-header button { padding: 3px 7px; }
+  .hsk-header .hsk-start { min-width: clamp(110px, 30vw, 132px); min-height: 48px; }
   .hsk-find { order: 1; flex-basis: 100%; }
   .hsk-find input { font-size: 16px; max-width: none; padding: 2px 6px; }
   .hsk-position, .hsk-find .small { font-size: 12px; }
   main.hsk-list { padding-inline: 5px; }
   .hsk-columns { display: none; }
   .hsk-row {
-    grid-template-columns: 33px minmax(0, 1fr) 42px; gap: 0 5px; padding: 2px 5px;
-    scroll-margin-top: 76px;
+    grid-template-columns: 34px minmax(0, 1fr) 42px; gap: 0 5px; padding: 2px 5px;
+    scroll-margin-top: 94px;
   }
+  .hsk-meta { display: grid; grid-row: 1 / 3; align-self: start; }
+  .hsk-meta .hsk-level { font-size: 11px; }
+  .hsk-meta .hsk-rank { min-height: 18px; }
   .hsk-terms, .hsk-terms > div { display: inline; }
   .hsk-terms .hsk-zh { display: inline-block; }
   .hsk-terms > div + div::before { content: ' · '; opacity: .5; }
@@ -370,11 +380,13 @@ main > .hsk-examples { margin: 10px 0; }
   .hsk-example .zh { font-size: 14px; }
   .hsk-controls button { padding-inline: 4px; font-size: 13px; }
 }
-@media (max-width: 430px) {
-  .hsk-header:has(.hsk-position) h1 { display: none; }
+@media (max-width: 445px) {
+  .hsk-header h1 { display: none; }
+  .hsk-position { display: grid; gap: 0; line-height: 1.3; text-align: left; }
 }
 @media (max-width: 355px) {
-  .hsk-header h1 { display: none; }
+  .hsk-header { column-gap: 4px; }
+  .hsk-position { font-size: 10px; }
 }
 
 .addlist { margin-top: 12px; line-height: 1.9; }
