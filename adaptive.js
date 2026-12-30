@@ -530,7 +530,7 @@
         let gain = 0;
         for (const w of ws) if (review || !resting[d].has(w)) gain += score(w, d).contextGain;
         const parts = plan?.sentenceParts(ws.filter(w=>!resting[d].has(w)));
-        const value = review ? review.sentence(ws).priority : parts.reduction;
+        const value = review ? review.sentence(ws,item.length).priority : parts.reduction;
         if (review && !value) continue;
         if (value > high + 1e-12) { best = { ...item, gain, reduction:null, ...parts }; high = value; }
       }

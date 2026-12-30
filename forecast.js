@@ -332,8 +332,8 @@
         return means;
       }
       const fit = base.fit(bank,events,t);
-      function performance(w,d) {
-        const means = forecasts(w,d,fit.score(w,d));
+      function performance(w,d,type) {
+        const means = forecasts(w,d,fit.score(w,d),type);
         return means.reduce((p,m,i) => p+m*groups[d].weights[i],0);
       }
       function predict(e) {

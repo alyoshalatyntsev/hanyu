@@ -2,7 +2,7 @@
   'use strict';
   const D = window.DATA, F = window.FSRS, forecasts = window.HanyuForecast;
   const openedAt = Date.now();
-  const RELEASE = 57;         // shown in the menu; goes up with the cache name in sw.js
+  const RELEASE = 58;         // shown in the menu; goes up with the cache name in sw.js
   const SENT_REST = 20 * 3600000;      // a sentence is not shown again within this time
   const TARGET_R = 0.85;      // aim to remember about 85% at the moment of review
   const DUE_THRESHOLD = 15;   // nothing new while this many parts are below target
@@ -1315,7 +1315,7 @@
   function startHsk(review) {
     if (current?.hsk) restHskPrompt();
     hsk.review = review;
-    hsk.kind = review ? (hsk.kind === 'sentence' ? 'sentence' : 'adaptive') : st.hskKind || 'adaptive';
+    hsk.kind = review ? 'auto' : st.hskKind || 'adaptive';
     showHskTest(!review && !current && hsk.query.trim() ? hsk.matches[0] : null);
   }
 
@@ -1330,9 +1330,19 @@
   };
   function reviewInfo(task) {
     const [label, why] = reviewReasons[task.review.reason];
+    const { word, sentence } = task.review.auto || {};
+    const time = x => Math.max(1,Math.round(x.seconds)) + 's';
+    let comparison = ' Review estimates what practice now could help you remember in a week.';
+    if (word && sentence) {
+      const [picked, other] = task.ws ? [sentence, word] : [word, sentence];
+      const format = task.ws ? 'a sentence' : 'a word';
+      comparison = (picked.benefit*other.seconds >= other.benefit*picked.seconds
+        ? ' Auto expects more benefit per minute from ' + format + '.'
+        : ' Auto is trying ' + format + ' to learn your pace.') +
+        ' Word ~' + time(word) + ' · sentence ~' + time(sentence) + '.';
+    }
     return el('button', { class: 'hsk-gain hsk-why', text: label, title: 'Why review this?',
-      onclick: () => toast((task.ws ? 'Main target · ' : '') + why +
-        ' Review estimates what practice now could help you remember in a week.') });
+      onclick: () => toast((task.ws ? 'Main target · ' : '') + why + comparison) });
   }
 
   function hskHeader(test, find) {
@@ -1353,6 +1363,7 @@
     };
     const mode = el('select', { class: 'hsk-kind', 'aria-label': 'Question selection',
       onchange: e => change('kind', e.target.value) },
+      hsk.review ? el('option', { value: 'auto', text: 'Auto' }) : null,
       el('option', { value: 'adaptive', text: hsk.review ? 'Words' : test ? 'Adaptive' : 'Adaptive words' }),
       el('option', { value: 'sentence', text: 'Sentences' }),
       hsk.review ? null : el('option', { value: 'order', text: 'In order' }));
@@ -1376,7 +1387,7 @@
           title: 'Test your knowledge', 'aria-pressed': String(test && !hsk.review),
           onclick: () => { if (!test || hsk.review) startHsk(false); } }),
         el('button', { class: 'plain hsk-review-start', text: 'Review',
-          title: 'Practise the words most likely to benefit from review', 'aria-pressed': String(test && hsk.review),
+          title: 'Choose a word or sentence to improve recall in a week', 'aria-pressed': String(test && hsk.review),
           onclick: () => { if (!hsk.review) startHsk(true); } })),
       find, position, mode, info,
       el('button', { class: 'plain hsk-models', text: 'Models', onclick: showModels }),
@@ -1626,14 +1637,20 @@
     showHskTest(null, current.done);
   }
 
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && current?.hsk && !current.done) current.interrupted = true;
+  });
   function hskSelection(task) {
-    const info = { mode: hsk.kind, bits: +task.gain.toFixed(5) };
+    const info = { mode: hsk.kind, bits: +task.gain.toFixed(5), elapsedMs: Date.now()-task.started };
+    if (task.interrupted) info.interrupted = true;
     if (Number.isFinite(task.reduction)) info.expectedReduction = +task.reduction.toFixed(8);
     if (Number.isFinite(task.direct)) info.directReduction = +task.direct.toFixed(8);
     if (Number.isFinite(task.transfer)) info.otherReduction = +task.transfer.toFixed(8);
     if (task.review) {
       info.mode = 'review';
-      info.review = { reason: task.review.reason, priority: +task.review.priority.toFixed(6) };
+      const { reason, priority, benefit, seconds, auto } = task.review;
+      info.review = { reason, priority:+priority.toFixed(6), benefit:+benefit.toFixed(6),
+        seconds:+seconds.toFixed(3), ...(auto ? {auto} : {}) };
     }
     return info;
   }
@@ -1643,24 +1660,26 @@
     hsk.last?.flush();
     const list = hsk.list, part = hskSkill(), pinned = index != null;
     const model = hsk.model = predictors().at(Date.now(), hsk.kind === 'sentence' ? 'hskSentence' : undefined);
-    const review = hsk.review ? window.HanyuReview.plan(hsk.bank, model, part, K.w) : null;
+    const review = hsk.review ? window.HanyuReview.plan(hsk.bank, model, part, K.w, events) : null;
+    const auto = hsk.review && hsk.kind === 'auto';
+    const pick = auto ? review.auto(hskAllowed, K.retired, hsk.recent, hsk.skipped) : null;
     hsk.observer?.disconnect();
     hsk.rows.clear();
     idle = null;
     main.classList.remove('hsk-list', 'hsk-reverse');
     const notice = el('div', { class: 'hsk-notice', role: 'status' }, announce ? hsk.last.notice : null);
-    if (hsk.kind === 'sentence') {
-      const item = model.bestSentence(part, hskAllowed, K.retired, hsk.skipped, pinned ? list[index].w : null, review);
+    if (hsk.kind === 'sentence' || pick?.item.s) {
+      const item = pick?.item || model.bestSentence(part, hskAllowed, K.retired, hsk.skipped, pinned ? list[index].w : null, review);
       if (!item) {
         showHskList(index);
         return toast(pinned ? 'No available 10–20 character sentence for this word.' : 'No fresh sentences available. Try words instead.');
       }
       const task = current = { hsk: true, type: 'hskSentence', part, sent: item.s, itemLength: item.length,
         ws: item.ws, gain: item.gain, reduction:item.reduction, direct:item.direct, transfer:item.transfer,
-        review: review?.sentence(item.ws), forecast: model.predict({ type: 'hskSentence', skill: part, ws: item.ws }), started: Date.now(), done: false };
+        review: pick?.review || review?.sentence(item.ws,item.length), forecast: model.predict({ type: 'hskSentence', skill: part, ws: item.ws }), started: Date.now(), done: false };
       return hskTranslation(task, notice);
     }
-    const selection = !pinned && hsk.kind !== 'order' ? model.bestWord(part, hskAllowed, hsk.recent, review) : null;
+    const selection = auto ? pick?.item : !pinned && hsk.kind !== 'order' ? model.bestWord(part, hskAllowed, hsk.recent, review) : null;
     if (!pinned) index = hsk.kind === 'order' ? Math.max(0, list.findIndex(x => x.w === st.hskNext)) : selection?.i;
     if (index == null) {
       showHskList();
@@ -1677,7 +1696,7 @@
     const word = list[index], reverse = hsk.reverse;
     if (hsk.kind === 'order' && st.hskNext !== word.w) { st.hskNext = word.w; save(); }
     const type = hsk.listening ? 'hskListen' : reverse ? 'vocabWord' : 'vocabChoice';
-    const task = current = { hsk: true, index, word: word.w, type, part, pinned, review: review?.word(word.w),
+    const task = current = { hsk: true, index, word: word.w, type, part, pinned, review: pick?.review || review?.word(word.w),
       forecast: model.predict({ type, skill: part, w: word.w }), before: hskPct(word.w, part),
       gain: model.score(word.w, part).gain, reduction:selection?.reduction, direct:selection?.direct, transfer:selection?.transfer,
       started: Date.now(), done: false, hintLetters: 0 };
@@ -1698,7 +1717,7 @@
     };
     idkNow = () => submit('', 'idk');
     const controls = el('div', { class: 'under hsk-controls' },
-      el('button', { text: 'Skip', title: 'Next word without grading', onclick: nextHskWord }),
+      el('button', { text: 'Skip', title: 'Next question without grading', onclick: nextHskWord }),
       el('button', { class: 'idk', ...idkShortcut, text: "✗ I don't know", onclick: idkNow }, idkKey()),
       el('button', { class: 'know', text: 'Trivially easy', onclick: () => mark(word.w, 'easy') }));
     const header = hskHeader(true);
